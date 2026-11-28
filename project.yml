@@ -4,7 +4,7 @@ options:
   deploymentTarget:
     iOS: "26.0"
 packages:
-  ZsignPackage:
+  Zsign:
     url: https://github.com/khcrysalis/Zsign-Package.git
     branch: package
 targets:
@@ -14,8 +14,8 @@ targets:
     sources:
       - path: Sources
     dependencies:
-      - package: ZsignPackage
-        product: ZsignSwift
+      - package: Zsign
+        product: Zsign
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tenban.myfirstapp
