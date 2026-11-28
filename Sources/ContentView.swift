@@ -423,11 +423,15 @@ enum DirectAppInstaller {
                 p12Password: password,
                 entitlementsPath: "",
                 removeProvision: !embedProvision,
-                completion: { _, error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
+                completion: { success in
+                    if success {
                         continuation.resume(returning: ())
+                    } else {
+                        continuation.resume(throwing: NSError(
+                            domain: "DirectAppInstaller",
+                            code: 500,
+                            userInfo: [NSLocalizedDescriptionKey: "Ký ứng dụng bằng Zsign thất bại. Kiểm tra lại tệp .p12, mật khẩu hoặc .mobileprovision."]
+                        ))
                     }
                 }
             )
