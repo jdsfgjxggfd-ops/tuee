@@ -375,7 +375,9 @@ enum DirectAppInstaller {
     }
 
     static func wrapITMSManifestURL(_ manifestURLString: String) -> URL? {
-        let encoded = manifestURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? manifestURLString
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#")
+        let encoded = manifestURLString.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURLString
         return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
     }
 
@@ -386,17 +388,19 @@ enum DirectAppInstaller {
         provisionURL: URL,
         password: String,
         bundleID: String,
+        version: String,
         displayName: String,
         serverURLString: String
     ) async throws -> URL {
         let cleanEndpoint = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let endpointURL = URL(string: cleanEndpoint),
               let scheme = endpointURL.scheme?.lowercased(),
-              scheme == "https" else {
+              scheme == "https",
+              endpointURL.host != nil else {
             throw NSError(
                 domain: "DirectAppInstaller",
                 code: 400,
-                userInfo: [NSLocalizedDescriptionKey: "URL Server ký bắt buộc phải dùng chuẩn https://."]
+                userInfo: [NSLocalizedDescriptionKey: "URL Server ký bắt buộc phải dùng chuẩn https:// hợp lệ."]
             )
         }
 
@@ -411,6 +415,7 @@ enum DirectAppInstaller {
                 ("password", password),
                 ("p12_password", password),
                 ("bundle_id", bundleID),
+                ("bundle_version", version),
                 ("bundle_name", displayName)
             ],
             files: [
@@ -4184,8 +4189,11 @@ final class CertificateStore {
     var activeCertificateID: UUID?
     var embedProvisionOnExport: Bool = true
     var syncFixedBundleIDOnExport: Bool = false
-    var installMethod: DirectInstallMethod = .directInstall
-    var signingServerURL: String = ""
+    // Nếu có server ký cố định, dán sẵn URL vào đây (vd: "https://sign.domaincuaban.com/api/sign")
+    static let defaultSigningServerURL = ""
+
+    var installMethod: DirectInstallMethod = .otaSigningServer
+    var signingServerURL: String = CertificateStore.defaultSigningServerURL
 
     var showCertificateGateSheet: Bool = false
     var gateReasonText: String? = nil
@@ -4213,7 +4221,8 @@ final class CertificateStore {
            let parsed = DirectInstallMethod(rawValue: rawMethod) {
             installMethod = parsed
         }
-        signingServerURL = defaults.string(forKey: signingServerKey) ?? ""
+        let savedServer = defaults.string(forKey: signingServerKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        signingServerURL = savedServer.isEmpty ? Self.defaultSigningServerURL : savedServer
 
         if let rawID = defaults.string(forKey: activeCertKey), let parsed = UUID(uuidString: rawID) {
             activeCertificateID = parsed
@@ -4243,9 +4252,13 @@ final class CertificateStore {
         return true
     }
 
+    var requiresSigningServer: Bool {
+        installMethod == .otaSigningServer || installMethod == .directInstall
+    }
+
     var isReadyForDirectInstall: Bool {
         guard hasUsableCertificate else { return false }
-        if installMethod == .otaSigningServer {
+        if requiresSigningServer {
             return hasValidSigningServer
         }
         return true
@@ -4315,7 +4328,7 @@ final class CertificateStore {
 
     /// Yêu cầu xác thực chứng chỉ .p12 + .mobileprovision + mật khẩu trước khi cài thẳng ứng dụng về máy
     func requireCertificateAndExecute(
-        reason: String = "Bắt buộc nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu hợp lệ để cài thẳng ứng dụng về máy.",
+        reason: String = "Bắt buộc nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu hợp lệ để ký và cài thẳng ứng dụng về máy.",
         action: @escaping (CertificateProfile) -> Void
     ) {
         if isReadyForDirectInstall, let cert = activeCertificate {
@@ -4325,12 +4338,12 @@ final class CertificateStore {
         pendingInstallAction = action
         if !hasUsableCertificate {
             if let current = activeCertificate, current.isExpired {
-                gateReasonText = "Chứng chỉ \"\(current.displayName)\" đã hết hạn. Hãy nhập bộ .p12 & .mobileprovision mới để cài đặt."
+                gateReasonText = "Chứng chỉ \"\(current.displayName)\" đã hết hạn. Hãy nhập bộ .p12 & .mobileprovision mới để ký cài đặt."
             } else {
                 gateReasonText = reason
             }
-        } else if installMethod == .otaSigningServer && !hasValidSigningServer {
-            gateReasonText = "Đã có chứng chỉ hợp lệ. Hãy nhập URL Server ký (https://...) hoặc đổi sang chế độ Tự động / TrollStore cục bộ."
+        } else if requiresSigningServer && !hasValidSigningServer {
+            gateReasonText = "Đã có chứng chỉ hợp lệ. Hãy nhập URL Server ký (https://...) để tiến hành ký .ipa và cài thẳng về iPhone."
         } else {
             gateReasonText = reason
         }
@@ -4345,8 +4358,8 @@ final class CertificateStore {
             Haptics.error()
             return
         }
-        if installMethod == .otaSigningServer && !hasValidSigningServer {
-            importErrorMessage = "Vui lòng nhập URL Server ký chuẩn https:// hoặc đổi sang Cài thẳng về máy (Tự động)."
+        if requiresSigningServer && !hasValidSigningServer {
+            importErrorMessage = "Vui lòng nhập URL Server ký chuẩn https:// để ký ứng dụng trước khi cài."
             Haptics.error()
             return
         }
@@ -4416,8 +4429,8 @@ final class CertificateStore {
                 onNotifyToast?("Xác thực chứng chỉ thành công: \(profile.displayName)", false)
 
                 if let action = pendingInstallAction {
-                    if installMethod == .otaSigningServer && !hasValidSigningServer {
-                        importErrorMessage = "Đã lưu chứng chỉ! Hãy dán URL Server ký (https://...) ở mục bên trên rồi bấm Cài đặt ngay."
+                    if requiresSigningServer && !hasValidSigningServer {
+                        importErrorMessage = "Đã lưu chứng chỉ! Hãy dán URL Server ký (https://...) ở mục bên trên rồi bấm Cài về máy ngay."
                         return
                     }
                     pendingInstallAction = nil
@@ -5560,23 +5573,23 @@ final class IPAWorkspaceStore {
                     return (s, "Chứng chỉ: \(certificate.displayName) (\(certificate.provision.teamIdentifier))", finalBID)
                 }.value
 
-                let usesRemoteOTA = (installMethod == .otaSigningServer)
-                    || (installMethod == .directInstall && trimmedServer.lowercased().hasPrefix("https://"))
+                let usesRemoteOTA = (installMethod == .otaSigningServer || installMethod == .directInstall)
 
                 try await Task.detached(priority: .userInitiated) {
                     try ZIPArchive.pack(sourceDir: root, to: outURL, compressFiles: compress) { prog, fileName in
                         Task { @MainActor [weak self] in
-                            self?.busyProgress = prog * (usesRemoteOTA ? 0.65 : 0.90)
+                            self?.busyProgress = prog * (usesRemoteOTA ? 0.60 : 0.90)
                             self?.busyDetail = fileName
                         }
                     }
                 }.value
 
                 pushUndoStep(certStep)
-                changeLog.insert("✓ Chuẩn bị cài \(sum.displayName) • \(certNote)", at: 0)
+                changeLog.insert("✓ Đóng gói \(sum.displayName) • \(certNote)", at: 0)
                 refreshWorkspace()
                 refreshExportedIPAs()
 
+                // 1. Chỉ xuất file .IPA
                 if installMethod == .shareIPA {
                     isBusy = false
                     Haptics.success()
@@ -5585,14 +5598,22 @@ final class IPAWorkspaceStore {
                     return
                 }
 
-                // 1. Nếu có Server ký HTTPS (OTA itms-services chuẩn Apple) -> ký & bật popup cài thẳng ra Màn hình chính
+                // 2. Ký qua Server HTTPS (zsign) -> Mở popup cài thẳng iOS (itms-services://)
                 if usesRemoteOTA {
+                    guard trimmedServer.lowercased().hasPrefix("https://") else {
+                        throw NSError(
+                            domain: "DirectAppInstaller",
+                            code: 400,
+                            userInfo: [NSLocalizedDescriptionKey: "Chưa có URL Server ký HTTPS. Hãy vào mục Chứng chỉ và dán URL server (https://...)."]
+                        )
+                    }
                     guard let pwd = KeychainStore.read(account: certificate.keychainPasswordAccount) else {
                         throw CertificateError.emptyPassword
                     }
-                    busyTitle = "Đang ký & cài \(sum.displayName)..."
-                    busyProgress = 0.82
-                    busyDetail = "Đang gửi chứng chỉ ký OTA..."
+
+                    busyTitle = "Đang ký & tạo link cài \(sum.displayName)..."
+                    busyProgress = 0.78
+                    busyDetail = "Đang gửi .ipa & .p12 lên server zsign..."
 
                     let p12URL = CertificateValidator.storedP12URL(for: certificate)
                     let provURL = CertificateValidator.storedProvisionURL(for: certificate)
@@ -5602,13 +5623,15 @@ final class IPAWorkspaceStore {
                         provisionURL: provURL,
                         password: pwd,
                         bundleID: activeBundleID,
+                        version: sum.version,
                         displayName: sum.displayName,
                         serverURLString: trimmedServer
                     )
 
                     isBusy = false
                     Haptics.success()
-                    showToast("Đang bật hộp thoại cài đặt app về máy...")
+                    showToast("Đã ký xong! Đang mở hộp thoại cài đặt iOS...")
+
                     let opened = await UIApplication.shared.open(installURL)
                     if !opened {
                         alertMessage = "Không mở được hộp thoại cài đặt iOS (\(installURL.absoluteString))."
@@ -5616,48 +5639,40 @@ final class IPAWorkspaceStore {
                     return
                 }
 
-                // 2. Cài thẳng cục bộ qua Local Server 127.0.0.1 (TrollStore / itms-services local manifest)
-                busyTitle = "Đang bật cài đặt thẳng..."
-                busyProgress = 0.95
-                busyDetail = "Khởi chạy dịch vụ cài đặt cục bộ..."
+                // 3. Chỉ mở TrollStore khi người dùng chủ động chọn đúng chế độ TrollStore
+                if installMethod == .trollStoreLocal {
+                    busyTitle = "Đang chuyển sang TrollStore..."
+                    busyProgress = 0.95
+                    busyDetail = "Khởi chạy máy chủ cục bộ..."
 
-                let port = try await LocalIPAServer.shared.startServing(
-                    ipaURL: outURL,
-                    bundleID: activeBundleID,
-                    version: sum.version,
-                    displayName: sum.displayName
-                )
-                let ipaLocalURL = "http://127.0.0.1:\(port)/app.ipa"
-                let encodedIPA = ipaLocalURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ipaLocalURL
-                let manifestLocalURL = "http://127.0.0.1:\(port)/manifest.plist"
+                    let port = try await LocalIPAServer.shared.startServing(
+                        ipaURL: outURL,
+                        bundleID: activeBundleID,
+                        version: sum.version,
+                        displayName: sum.displayName
+                    )
+                    let ipaLocalURL = "http://127.0.0.1:\(port)/app.ipa"
+                    var allowed = CharacterSet.urlQueryAllowed
+                    allowed.remove(charactersIn: "&=+#")
+                    let encodedIPA = ipaLocalURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? ipaLocalURL
 
-                isBusy = false
+                    isBusy = false
 
-                // Ưu tiên TrollStore nếu máy có cài
-                if let tsURL = URL(string: "apple-magnifier://install?url=\(encodedIPA)"),
-                   UIApplication.shared.canOpenURL(tsURL),
-                   await UIApplication.shared.open(tsURL) {
-                    Haptics.success()
-                    showToast("Đang cài thẳng \(sum.displayName) về máy...")
+                    if let tsURL = URL(string: "apple-magnifier://install?url=\(encodedIPA)"),
+                       await UIApplication.shared.open(tsURL) {
+                        Haptics.success()
+                        showToast("Đã gửi \(sum.displayName) sang TrollStore")
+                        return
+                    }
+
+                    Haptics.error()
+                    alertMessage = "Không mở được TrollStore. Nếu máy không có TrollStore, hãy chuyển sang chế độ Ký qua Server HTTPS."
                     return
                 }
-
-                // Thử gọi trực tiếp trình cài đặt hệ thống itms-services (chỉ chế độ tự động)
-                if installMethod == .directInstall,
-                   let itmsLocal = DirectAppInstaller.wrapITMSManifestURL(manifestLocalURL),
-                   await UIApplication.shared.open(itmsLocal) {
-                    Haptics.success()
-                    showToast("Đã gửi yêu cầu cài \(sum.displayName) tới iOS")
-                    return
-                }
-
-                Haptics.error()
-                alertMessage = "Không mở được trình cài đặt cục bộ. Để iOS bật popup cài thẳng app ra Màn hình chính trên mọi máy, hãy dán URL Server ký HTTPS trong mục Chứng chỉ, hoặc chọn Mở bằng công cụ ký trên máy."
-                NativeShareHelper.share(url: outURL)
             } catch {
                 isBusy = false
                 Haptics.error()
-                alertMessage = "Lỗi cài đặt: \(error.localizedDescription)"
+                alertMessage = "Lỗi ký / cài đặt: \(error.localizedDescription)"
             }
         }
     }
@@ -8252,9 +8267,9 @@ struct CertificateGateSheet: View {
                         }
                     }
 
-                    if certs.installMethod == .otaSigningServer || certs.installMethod == .directInstall {
+                    if certs.requiresSigningServer {
                         TextField(
-                            "URL Server ký OTA https://... (tùy chọn với Tự động)",
+                            "https://sign.domaincuaban.com/api/sign (bắt buộc)",
                             text: Binding(
                                 get: { certs.signingServerURL },
                                 set: { certs.setSigningServerURL($0) }
@@ -8269,12 +8284,10 @@ struct CertificateGateSheet: View {
                     Text("Phương thức cài đặt trực tiếp về máy")
                 } footer: {
                     switch certs.installMethod {
-                    case .directInstall:
-                        Text("Tự động ưu tiên ký OTA HTTPS nếu có URL server; nếu bỏ trống sẽ phát máy chủ cục bộ 127.0.0.1 để đẩy thẳng cài đặt về máy.")
-                    case .otaSigningServer:
-                        Text("Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS (zsign) của bạn rồi bật hộp thoại iOS cài thẳng app ra Màn hình chính.")
+                    case .directInstall, .otaSigningServer:
+                        Text("Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS (zsign) rồi bật hộp thoại iOS (itms-services://) cài thẳng app ra Màn hình chính.")
                     case .trollStoreLocal:
-                        Text("Phát máy chủ cục bộ 127.0.0.1 và mở thẳng sang TrollStore để cài ứng dụng không cần server ngoài.")
+                        Text("Chỉ dành cho máy đã cài TrollStore: phát máy chủ cục bộ 127.0.0.1 và mở thẳng sang TrollStore.")
                     case .shareIPA:
                         Text("Đóng gói file .ipa và mở bảng Chia sẻ sang ESign / Feather / Tệp.")
                     }
@@ -10309,9 +10322,9 @@ struct APISettingsTab: View {
                         }
                     }
 
-                    if certs.installMethod == .otaSigningServer || certs.installMethod == .directInstall {
+                    if certs.requiresSigningServer {
                         TextField(
-                            "URL Server ký OTA https://...",
+                            "https://sign.domaincuaban.com/api/sign (bắt buộc)",
                             text: Binding(
                                 get: { certs.signingServerURL },
                                 set: { certs.setSigningServerURL($0) }
