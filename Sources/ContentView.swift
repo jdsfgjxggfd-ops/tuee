@@ -2811,7 +2811,7 @@ struct ModelScanResult: Sendable {
     let endpointNote: String?
 }
 
-struct AIPatchAction: Codable, Identifiable, Sendable {
+struct AIPatchAction: Codable, Identifiable, Hashable, Sendable {
     var id: String { "\(type)|\(key ?? "")|\(path ?? "")|\(value ?? "")|\(find ?? "")" }
     let type: String
     let key: String?
@@ -2840,7 +2840,7 @@ struct AIPatchAction: Codable, Identifiable, Sendable {
     }
 }
 
-struct AIPatchEnvelope: Codable, Sendable {
+struct AIPatchEnvelope: Codable, Hashable, Sendable {
     let summary: String?
     let actions: [AIPatchAction]
 }
@@ -10859,6 +10859,9 @@ struct FileDetailEditorView: View {
     @State private var showFindReplace = false
     @State private var findQuery = ""
     @State private var replaceQuery = ""
+    @State private var showVisualPlistEditor = false
+    @State private var showStringsEditor = false
+    @State private var showHexEditor = false
 
     private let previewShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
@@ -10987,23 +10990,26 @@ struct FileDetailEditorView: View {
                     }
 
                     if node.url.pathExtension.lowercased() == "plist" {
-                        NavigationLink {
-                            VisualPlistTreeEditorView(plistURL: node.url, store: store)
+                        Button {
+                            Haptics.light()
+                            showVisualPlistEditor = true
                         } label: {
                             Label("Sửa dạng Cây Plist trực quan", systemImage: "list.bullet.indent")
                         }
                     }
 
                     if node.url.pathExtension.lowercased() == "strings" {
-                        NavigationLink {
-                            StringsFileEditorView(fileURL: node.url, store: store)
+                        Button {
+                            Haptics.light()
+                            showStringsEditor = true
                         } label: {
                             Label("Sửa Bản dịch (.strings)", systemImage: "character.book.closed")
                         }
                     }
 
-                    NavigationLink {
-                        StreamingHexEditorView(fileURL: node.url, title: node.name, store: store)
+                    Button {
+                        Haptics.light()
+                        showHexEditor = true
                     } label: {
                         Label("Xem & Vá Hex (4KB/trang)", systemImage: "number.square")
                     }
@@ -11046,6 +11052,15 @@ struct FileDetailEditorView: View {
                     Button("Lưu") { saveFile() }
                 }
             }
+        }
+        .navigationDestination(isPresented: $showVisualPlistEditor) {
+            VisualPlistTreeEditorView(plistURL: node.url, store: store)
+        }
+        .navigationDestination(isPresented: $showStringsEditor) {
+            StringsFileEditorView(fileURL: node.url, store: store)
+        }
+        .navigationDestination(isPresented: $showHexEditor) {
+            StreamingHexEditorView(fileURL: node.url, title: node.name, store: store)
         }
         .sheet(item: $quickLookItem) { item in
             QuickLookPreviewSheet(url: item.url)
