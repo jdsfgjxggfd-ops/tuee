@@ -1,6 +1,8 @@
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.1 — PHẦN 1/5 (XÓA CODE CŨ, DÁN TỪ ĐÂY)
-// Ghép lần lượt Phần 1 -> 2 -> 3 -> 4 -> 5 vào cùng 1 file ContentView.swift
+// TUEEHUB IPA STUDIO v8.0 — FULL EDITION (XÓA CODE CŨ, DÁN TOÀN BỘ VÀO ContentView.swift)
+// Bao gồm: Repo Hub, Tải Resumable, Giải nén .DEB + Kho Tweak, Soi sâu Mach-O/ObjC/Hex,
+// Kiểm toán Bảo mật, Sửa Cây Plist, Entitlements/X.509, Đa Workspace, PlugIns,
+// Công thức Mod, Diff bản gốc, Grep nội dung, Dịch .strings & AI Studio v8.0
 // ============================================================================
 
 import Foundation
@@ -283,10 +285,41 @@ final class LocalIPAServer: @unchecked Sendable {
             }
 
             let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
+            let parsedRange = Self.parseByteRange(from: reqText, fileSize: size)
+
+            if let range = parsedRange, size > 0 {
+                let length = range.end - range.start + 1
+                let header = """
+                HTTP/1.1 206 Partial Content\r
+                Content-Type: application/octet-stream\r
+                Content-Disposition: attachment; filename="app.ipa"\r
+                Accept-Ranges: bytes\r
+                Content-Range: bytes \(range.start)-\(range.end)/\(size)\r
+                Content-Length: \(length)\r
+                Connection: close\r
+                \r\n
+                """
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { err in
+                    guard err == nil, !isHead, let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                        connection.cancel()
+                        return
+                    }
+                    do {
+                        try handle.seek(toOffset: UInt64(range.start))
+                        self.streamFile(handle: handle, remaining: length, to: connection)
+                    } catch {
+                        try? handle.close()
+                        connection.cancel()
+                    }
+                })
+                return
+            }
+
             let header = """
             HTTP/1.1 200 OK\r
             Content-Type: application/octet-stream\r
             Content-Disposition: attachment; filename="app.ipa"\r
+            Accept-Ranges: bytes\r
             Content-Length: \(size)\r
             Connection: close\r
             \r\n
@@ -297,13 +330,47 @@ final class LocalIPAServer: @unchecked Sendable {
                     connection.cancel()
                     return
                 }
-                self.streamFile(handle: handle, to: connection)
+                self.streamFile(handle: handle, remaining: size, to: connection)
             })
         }
     }
 
-    private func streamFile(handle: FileHandle, to connection: NWConnection) {
-        let chunk = (try? handle.read(upToCount: 262_144)) ?? Data()
+    private static func parseByteRange(from requestText: String, fileSize: Int64) -> (start: Int64, end: Int64)? {
+        guard fileSize > 0 else { return nil }
+        for line in requestText.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            guard lower.hasPrefix("range:") else { continue }
+            guard let bytesIdx = lower.range(of: "bytes=") else { continue }
+            let spec = String(line[bytesIdx.upperBound...])
+                .components(separatedBy: ",").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false)
+            guard bounds.count == 2 else { continue }
+            let startStr = String(bounds[0]).trimmingCharacters(in: .whitespaces)
+            let endStr = String(bounds[1]).trimmingCharacters(in: .whitespaces)
+
+            if startStr.isEmpty, let suffix = Int64(endStr), suffix > 0 {
+                let s = max(0, fileSize - suffix)
+                return (s, fileSize - 1)
+            }
+            if let s = Int64(startStr), s >= 0, s < fileSize {
+                let e = min(fileSize - 1, Int64(endStr) ?? (fileSize - 1))
+                if e >= s { return (s, e) }
+            }
+        }
+        return nil
+    }
+
+    private func streamFile(handle: FileHandle, remaining: Int64, to connection: NWConnection) {
+        if remaining <= 0 {
+            try? handle.close()
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+        let toRead = Int(min(remaining, 262_144))
+        let chunk = (try? handle.read(upToCount: toRead)) ?? Data()
         if chunk.isEmpty {
             try? handle.close()
             connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
@@ -311,13 +378,14 @@ final class LocalIPAServer: @unchecked Sendable {
             })
             return
         }
+        let nextRemaining = remaining - Int64(chunk.count)
         connection.send(content: chunk, completion: .contentProcessed { [weak self] err in
             if err != nil {
                 try? handle.close()
                 connection.cancel()
                 return
             }
-            self?.streamFile(handle: handle, to: connection)
+            self?.streamFile(handle: handle, remaining: nextRemaining, to: connection)
         })
     }
 }
@@ -412,7 +480,8 @@ enum DirectAppInstaller {
         p12URL: URL,
         provisionURL: URL,
         password: String,
-        embedProvision: Bool
+        embedProvision: Bool,
+        entitlementsPath: String = ""
     ) async throws {
         #if canImport(ZsignSwift) || canImport(Zsign)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -421,7 +490,7 @@ enum DirectAppInstaller {
                 provisionPath: provisionURL.path,
                 p12Path: p12URL.path,
                 p12Password: password,
-                entitlementsPath: "",
+                entitlementsPath: entitlementsPath,
                 removeProvision: !embedProvision,
                 completion: { success in
                     if success {
@@ -2762,6 +2831,10 @@ struct AIPatchAction: Codable, Identifiable, Sendable {
         case "delete_path": return "Xóa tệp/thư mục: \(path ?? "?")"
         case "write_text_file": return "Ghi tệp: \(path ?? "?")"
         case "replace_in_file": return "Thay chuỗi trong \(path ?? "?")"
+        case "sync_plugins_bundle_id": return "Đồng bộ Bundle ID PlugIns khớp App chính"
+        case "strip_localizations": return "Xóa gói ngôn ngữ thừa (.lproj)"
+        case "remove_dylib_load": return "Gỡ lệnh load Dylib: \(path ?? "?")"
+        case "rewrite_dylib_path": return "Đổi đường dẫn Dylib: \(find ?? "?") → \(replace ?? "?")"
         default: return note ?? type
         }
     }
@@ -3603,6 +3676,21 @@ enum AIPatchEngine {
                    !urls.contains(u) {
                     urls.append(u)
                 }
+            case "strip_localizations":
+                for u in LocalizationCleaner.removableURLs(in: appBundleURL) where !urls.contains(u) {
+                    urls.append(u)
+                }
+            case "sync_plugins_bundle_id":
+                let bid = (PlistHelper.readDict(url: infoURL)?["CFBundleIdentifier"] as? String) ?? ""
+                for ext in AppExtensionInspector.scanPlugIns(in: appBundleURL, mainBundleID: bid) {
+                    let u = ext.url.appendingPathComponent("Info.plist")
+                    if !urls.contains(u) { urls.append(u) }
+                }
+            case "remove_dylib_load", "rewrite_dylib_path":
+                if let exec = PlistHelper.readDict(url: infoURL)?["CFBundleExecutable"] as? String {
+                    let u = appBundleURL.appendingPathComponent(exec)
+                    if !urls.contains(u) { urls.append(u) }
+                }
             default: break
             }
         }
@@ -3721,6 +3809,55 @@ enum AIPatchEngine {
                     logs.append("✓ Đã thay chuỗi trong \(rel)")
                 } catch {
                     logs.append("❌ Lỗi ghi \(rel): \(error.localizedDescription)")
+                }
+
+            case "sync_plugins_bundle_id":
+                let mainBID = (PlistHelper.readDict(url: infoURL)?["CFBundleIdentifier"] as? String) ?? ""
+                guard !mainBID.isEmpty else {
+                    logs.append("⚠️ Không xác định được Bundle ID app chính để đồng bộ PlugIns")
+                    continue
+                }
+                do {
+                    let syncLogs = try AppExtensionInspector.syncExtensionBundleIDs(in: appBundleURL, newMainBundleID: mainBID)
+                    logs.append(contentsOf: syncLogs.isEmpty ? ["• PlugIns đã đồng bộ sẵn"] : syncLogs)
+                } catch {
+                    logs.append("❌ Lỗi đồng bộ PlugIns: \(error.localizedDescription)")
+                }
+
+            case "strip_localizations":
+                let targets = LocalizationCleaner.removableURLs(in: appBundleURL)
+                var removed = 0
+                for u in targets {
+                    if (try? fm.removeItem(at: u)) != nil { removed += 1 }
+                }
+                logs.append(removed > 0 ? "✓ Đã dọn \(removed) gói ngôn ngữ .lproj thừa" : "• Không có .lproj thừa")
+
+            case "remove_dylib_load":
+                guard let targetPath = action.path,
+                      let exec = PlistHelper.readDict(url: infoURL)?["CFBundleExecutable"] as? String else {
+                    logs.append("⚠️ Thiếu đường dẫn dylib cho remove_dylib_load")
+                    continue
+                }
+                let execURL = appBundleURL.appendingPathComponent(exec)
+                do {
+                    let n = try MachODylibManager.removeDylibLoadCommand(in: execURL, targetPath: targetPath)
+                    logs.append(n > 0 ? "✓ Đã gỡ lệnh load Dylib: \(targetPath)" : "• Không tìm thấy lệnh load: \(targetPath)")
+                } catch {
+                    logs.append("❌ Lỗi gỡ Dylib: \(error.localizedDescription)")
+                }
+
+            case "rewrite_dylib_path":
+                guard let oldP = action.find, let newP = action.replace,
+                      let exec = PlistHelper.readDict(url: infoURL)?["CFBundleExecutable"] as? String else {
+                    logs.append("⚠️ Thiếu find/replace cho rewrite_dylib_path")
+                    continue
+                }
+                let execURL = appBundleURL.appendingPathComponent(exec)
+                do {
+                    let n = try MachODylibManager.rewriteDylibPath(in: execURL, oldPath: oldP, newPath: newP)
+                    logs.append(n > 0 ? "✓ Đã đổi đường dẫn Dylib: \(oldP) → \(newP)" : "• Không tìm thấy đường dẫn: \(oldP)")
+                } catch {
+                    logs.append("❌ Lỗi đổi đường dẫn Dylib: \(error.localizedDescription)")
                 }
 
             default:
@@ -4811,6 +4948,7 @@ final class IPAWorkspaceStore {
     var isScanningBinary = false
     var iconRefreshID = UUID()
     var compressOnExport: Bool = true
+    var useCustomEntitlementsOnSign: Bool = false
     private(set) var undoStack: [UndoStep] = []
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -4822,6 +4960,7 @@ final class IPAWorkspaceStore {
     private let maxUndoSteps = 10
 
     private let compressKey = "IPAStudio_Compress"
+    private let customEntToggleKey = "IPAStudio_v8_UseCustomEntitlements"
     private let lastSourceNameKey = "IPAStudio_v55_LastSource"
     private let lastSourceSizeKey = "IPAStudio_v55_LastSize"
     private let lastSourceSHAKey = "IPAStudio_v55_LastSHA"
@@ -4844,9 +4983,16 @@ final class IPAWorkspaceStore {
         return dir
     }
 
+    nonisolated var customEntitlementsFileURL: URL {
+        documentsDir.appendingPathComponent("CustomSignEntitlements_v8.plist")
+    }
+
     init() {
         if UserDefaults.standard.object(forKey: compressKey) != nil {
             compressOnExport = UserDefaults.standard.bool(forKey: compressKey)
+        }
+        if UserDefaults.standard.object(forKey: customEntToggleKey) != nil {
+            useCustomEntitlementsOnSign = UserDefaults.standard.bool(forKey: customEntToggleKey)
         }
         AttachmentProcessor.cleanupOldCache(olderThanHours: 48)
         Task {
@@ -4858,6 +5004,157 @@ final class IPAWorkspaceStore {
     func setCompressOnExport(_ value: Bool) {
         compressOnExport = value
         UserDefaults.standard.set(value, forKey: compressKey)
+    }
+
+    func setUseCustomEntitlements(_ value: Bool) {
+        useCustomEntitlementsOnSign = value
+        UserDefaults.standard.set(value, forKey: customEntToggleKey)
+    }
+
+    func loadCustomEntitlementsXML() -> String {
+        (try? String(contentsOf: customEntitlementsFileURL, encoding: .utf8)) ?? ""
+    }
+
+    func saveCustomEntitlementsXML(_ xml: String) throws {
+        try Data(xml.utf8).write(to: customEntitlementsFileURL, options: .atomic)
+    }
+
+    func clearCustomEntitlementsXML() {
+        try? FileManager.default.removeItem(at: customEntitlementsFileURL)
+    }
+
+    func applyLoadedProjectSummary(_ analyzed: IPAWorkspaceSummary, projectTitle: String) {
+        UserDefaults.standard.set(analyzed.sourceFileName, forKey: lastSourceNameKey)
+        UserDefaults.standard.set(Int(analyzed.originalIPASize), forKey: lastSourceSizeKey)
+        UserDefaults.standard.set(analyzed.sha256Short, forKey: lastSourceSHAKey)
+        applySummary(analyzed)
+        pinnedFilesForAI = []
+        scannedBinaryURLs = []
+        includeBinaryURLsInAI = false
+        includeEntitlementsInAI = false
+        undoStack = []
+        iconRefreshID = UUID()
+        changeLog = ["Đã chuyển sang dự án: \(projectTitle)"]
+    }
+
+    func removeDylibLoadCommandFromMainBinary(path: String) {
+        guard let sum = summary, let execURL = sum.machO?.executableURL else { return }
+        let sigURL = sum.appBundleURL.appendingPathComponent("_CodeSignature")
+        let backupDir = undoBackupDir
+        let shortName = (path as NSString).lastPathComponent
+
+        Task {
+            do {
+                let (step, removed) = try await Task.detached(priority: .userInitiated) {
+                    let s = Self.createUndoStep(label: "Gỡ Dylib \(shortName)", for: [execURL, sigURL], rootBackupDir: backupDir)
+                    let count = try MachODylibManager.removeDylibLoadCommand(in: execURL, targetPath: path)
+                    if count > 0, FileManager.default.fileExists(atPath: sigURL.path) {
+                        try? FileManager.default.removeItem(at: sigURL)
+                    }
+                    return (s, count)
+                }.value
+                if removed > 0 {
+                    pushUndoStep(step)
+                    changeLog.insert("✓ Đã gỡ LC_LOAD_DYLIB: \(shortName)", at: 0)
+                    refreshWorkspace()
+                    Haptics.medium()
+                    showToast("Đã gỡ lệnh load \(shortName)")
+                } else {
+                    showToast("Không tìm thấy lệnh load cần gỡ", isError: true)
+                }
+            } catch {
+                Haptics.error()
+                alertMessage = "Lỗi gỡ Dylib: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func rewriteDylibLoadPathInMainBinary(oldPath: String, newPath: String) {
+        let cleanNew = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sum = summary, let execURL = sum.machO?.executableURL, !cleanNew.isEmpty else { return }
+        let sigURL = sum.appBundleURL.appendingPathComponent("_CodeSignature")
+        let backupDir = undoBackupDir
+        let shortName = (oldPath as NSString).lastPathComponent
+
+        Task {
+            do {
+                let (step, count) = try await Task.detached(priority: .userInitiated) {
+                    let s = Self.createUndoStep(label: "Đổi đường dẫn \(shortName)", for: [execURL, sigURL], rootBackupDir: backupDir)
+                    let changed = try MachODylibManager.rewriteDylibPath(in: execURL, oldPath: oldPath, newPath: cleanNew)
+                    if changed > 0, FileManager.default.fileExists(atPath: sigURL.path) {
+                        try? FileManager.default.removeItem(at: sigURL)
+                    }
+                    return (s, changed)
+                }.value
+                if count > 0 {
+                    pushUndoStep(step)
+                    changeLog.insert("✓ Đổi Dylib: \(oldPath) → \(cleanNew)", at: 0)
+                    refreshWorkspace()
+                    Haptics.success()
+                    showToast("Đã đổi đường dẫn Dylib")
+                } else {
+                    showToast("Không tìm thấy đường dẫn khớp trong Mach-O", isError: true)
+                }
+            } catch {
+                Haptics.error()
+                alertMessage = "Lỗi đổi đường dẫn Dylib: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func reinstallExportedIPA(_ item: ExportedIPAItem, metadata: ExportedIPAMetadata) {
+        isBusy = true
+        busyTitle = "Đang chuẩn bị cài \(metadata.displayName)"
+        busyProgress = 0.85
+        busyDetail = "Khởi chạy máy chủ nội bộ (Range 206)..."
+
+        Task {
+            do {
+                let port = try await LocalIPAServer.shared.startServing(
+                    ipaURL: item.url,
+                    bundleID: metadata.bundleID,
+                    version: metadata.version,
+                    displayName: metadata.displayName
+                )
+                let ipaLocalURL = "http://127.0.0.1:\(port)/app.ipa"
+                guard let installURL = DirectAppInstaller.buildSemiLocalITMSURL(
+                    localIPAURL: ipaLocalURL,
+                    bundleID: metadata.bundleID,
+                    version: metadata.version,
+                    displayName: metadata.displayName
+                ) else {
+                    throw NSError(
+                        domain: "DirectAppInstaller",
+                        code: 500,
+                        userInfo: [NSLocalizedDescriptionKey: "Không tạo được đường dẫn itms-services:// hợp lệ."]
+                    )
+                }
+
+                if self.installBgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.installBgTaskID)
+                    self.installBgTaskID = .invalid
+                }
+                self.installBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "LocalIPAReinstall") { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.installBgTaskID != .invalid else { return }
+                        UIApplication.shared.endBackgroundTask(self.installBgTaskID)
+                        self.installBgTaskID = .invalid
+                    }
+                }
+
+                isBusy = false
+                Haptics.success()
+                showToast("Đang bật hộp thoại cài lại \(metadata.displayName)...")
+                let opened = await UIApplication.shared.open(installURL)
+                if !opened {
+                    alertMessage = "Không mở được hộp thoại cài đặt iOS."
+                }
+            } catch {
+                isBusy = false
+                Haptics.error()
+                alertMessage = "Lỗi cài lại IPA: \(error.localizedDescription)"
+            }
+        }
     }
 
     func showToast(_ text: String, isError: Bool = false) {
@@ -5048,9 +5345,11 @@ final class IPAWorkspaceStore {
                 }.value
 
                 busyTitle = "Đang phân tích IPA..."
-                busyDetail = "Soi Info.plist, Mach-O & Entitlements"
+                busyDetail = "Soi Info.plist, Mach-O, Entitlements & Chụp mốc Diff"
                 let analyzed = try await Task.detached(priority: .userInitiated) {
-                    try Self.analyzeWorkspace(root: destRoot, sourceName: sourceName, originalSize: originalSize, shaShort: sha)
+                    let result = try Self.analyzeWorkspace(root: destRoot, sourceName: sourceName, originalSize: originalSize, shaShort: sha)
+                    IPADiffEngine.captureBaseline(appBundleURL: result.appBundleURL, workspaceRoot: destRoot)
+                    return result
                 }.value
 
                 UserDefaults.standard.set(sourceName, forKey: lastSourceNameKey)
@@ -5652,13 +5951,17 @@ final class IPAWorkspaceStore {
 
                     let p12URL = CertificateValidator.storedP12URL(for: certificate)
                     let provURL = CertificateValidator.storedProvisionURL(for: certificate)
+                    let customEntPath: String = (useCustomEntitlementsOnSign && FileManager.default.fileExists(atPath: customEntitlementsFileURL.path))
+                        ? customEntitlementsFileURL.path
+                        : ""
                     try await Task.detached(priority: .userInitiated) {
                         try await DirectAppInstaller.signOnDevice(
                             appBundleURL: appBundle,
                             p12URL: p12URL,
                             provisionURL: provURL,
                             password: pwd,
-                            embedProvision: embedProvision
+                            embedProvision: embedProvision,
+                            entitlementsPath: customEntPath
                         )
                     }.value
                 }
@@ -6055,7 +6358,7 @@ final class IPAWorkspaceStore {
         let extraBlock = extra.isEmpty ? "" : "\n\nYÊU CẦU TÙY CHỈNH CỦA NGƯỜI DÙNG:\n\(extra)"
 
         return """
-        Bạn là chuyên gia iOS Reverse Engineering, IPA Modding và trợ lý phân tích tài liệu/mã nguồn trong TueeHub IPA Studio v7.1. Trả lời tiếng Việt ngắn gọn, rõ ràng, kỹ thuật chuẩn xác. Khi đưa mã nguồn luôn bọc bằng ```ngôn_ngữ để hiển thị đẹp.\(extraBlock)
+        Bạn là chuyên gia iOS Reverse Engineering, IPA Modding và trợ lý phân tích tài liệu/mã nguồn trong TueeHub IPA Studio v8.0. Trả lời tiếng Việt ngắn gọn, rõ ràng, kỹ thuật chuẩn xác. Khi đưa mã nguồn luôn bọc bằng ```ngôn_ngữ để hiển thị đẹp.\(extraBlock)
 
         Dữ liệu IPA hiện tại:
         \(ipaContext)
@@ -6073,11 +6376,15 @@ final class IPAWorkspaceStore {
             {"type": "delete_path", "path": "PlugIns"},
             {"type": "patch_plist_file", "path": "Sub/File.plist", "key": "Key", "value": "123", "valueType": "int"},
             {"type": "write_text_file", "path": "config.json", "content": "{...}"},
-            {"type": "replace_in_file", "path": "file.txt", "find": "old", "replace": "new"}
+            {"type": "replace_in_file", "path": "file.txt", "find": "old", "replace": "new"},
+            {"type": "sync_plugins_bundle_id"},
+            {"type": "strip_localizations"},
+            {"type": "remove_dylib_load", "path": "@executable_path/Frameworks/Old.dylib"},
+            {"type": "rewrite_dylib_path", "find": "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", "replace": "@rpath/CydiaSubstrate.framework/CydiaSubstrate"}
           ]
         }
         ```
-        `type`: set_plist | delete_plist | patch_plist_file | delete_path | write_text_file | replace_in_file.
+        `type`: set_plist | delete_plist | patch_plist_file | delete_path | write_text_file | replace_in_file | sync_plugins_bundle_id | strip_localizations | remove_dylib_load | rewrite_dylib_path.
         `valueType`: string | bool | int | array | array_int. `path` tính từ bên trong `.app`.
         Nếu người dùng chỉ hỏi, phân tích tệp đính kèm hoặc chat bình thường, KHÔNG xuất khối ipa_patch.
         """
@@ -6243,8 +6550,59 @@ final class AIChatStore {
         }
     }
 
+    private let pinnedSessionsKey = "IPAStudio_v8_PinnedSessions"
+
+    var pinnedSessionIDs: Set<UUID> {
+        let raw = UserDefaults.standard.stringArray(forKey: pinnedSessionsKey) ?? []
+        return Set(raw.compactMap { UUID(uuidString: $0) })
+    }
+
+    func isSessionPinned(_ id: UUID) -> Bool {
+        pinnedSessionIDs.contains(id)
+    }
+
+    func togglePinSession(id: UUID) {
+        var set = pinnedSessionIDs
+        if set.contains(id) { set.remove(id) } else { set.insert(id) }
+        UserDefaults.standard.set(set.map(\.uuidString), forKey: pinnedSessionsKey)
+        Haptics.selection()
+    }
+
+    func renameSession(id: UUID, to newTitle: String) {
+        let clean = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if currentSessionID == id {
+            currentSessionTitle = clean
+            persistCurrentSession()
+        } else {
+            Task {
+                if var loaded = await Task.detached(priority: .userInitiated, operation: {
+                    ChatHistoryStorage.loadSession(id: id)
+                }).value {
+                    loaded.title = clean
+                    ChatHistoryStorage.save(loaded)
+                    refreshSessionList()
+                }
+            }
+        }
+        if let idx = sessionSummaries.firstIndex(where: { $0.id == id }) {
+            let old = sessionSummaries[idx]
+            sessionSummaries[idx] = ChatSessionSummary(
+                id: old.id,
+                title: clean,
+                updatedAt: old.updatedAt,
+                messageCount: old.messageCount,
+                preview: old.preview
+            )
+        }
+        Haptics.light()
+    }
+
     func deleteSession(id: UUID) {
         ChatHistoryStorage.deleteSession(id: id)
+        var set = pinnedSessionIDs
+        set.remove(id)
+        UserDefaults.standard.set(set.map(\.uuidString), forKey: pinnedSessionsKey)
         sessionSummaries.removeAll { $0.id == id }
         if currentSessionID == id {
             currentSessionID = UUID()
@@ -6928,14 +7286,20 @@ struct DroppedFileTransfer: Transferable, Sendable {
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 3/5 ==="
 // ============================================================================
 
-// MARK: - Markdown & Code Block Parser (Hỗ trợ cả khi đang Streaming)
+// MARK: - Markdown, Heading, Blockquote, Table & Code Block Parser (v8.0)
 enum MessageContentBlock: Identifiable, Sendable {
     case text(id: Int, content: String)
+    case heading(id: Int, level: Int, content: String)
+    case quote(id: Int, content: String)
+    case table(id: Int, headers: [String], rows: [[String]])
     case code(id: Int, language: String, content: String)
 
     var id: Int {
         switch self {
         case .text(let id, _): return id
+        case .heading(let id, _, _): return id
+        case .quote(let id, _): return id
+        case .table(let id, _, _): return id
         case .code(let id, _, _): return id
         }
     }
@@ -6943,17 +7307,15 @@ enum MessageContentBlock: Identifiable, Sendable {
 
 enum MarkdownBlockParser {
     static func parse(_ raw: String) -> [MessageContentBlock] {
-        guard raw.contains("```") else {
-            return [.text(id: 0, content: raw)]
-        }
-
         let lines = raw.components(separatedBy: "\n")
         var blocks: [MessageContentBlock] = []
         var currentText: [String] = []
         var currentCode: [String] = []
+        var currentQuote: [String] = []
         var currentLang = ""
         var inCode = false
         var nextID = 0
+        var idx = 0
 
         func flushText() {
             let joined = currentText.joined(separator: "\n").trimmingCharacters(in: .newlines)
@@ -6964,6 +7326,15 @@ enum MarkdownBlockParser {
             currentText.removeAll(keepingCapacity: true)
         }
 
+        func flushQuote() {
+            let joined = currentQuote.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !joined.isEmpty {
+                blocks.append(.quote(id: nextID, content: joined))
+                nextID += 1
+            }
+            currentQuote.removeAll(keepingCapacity: true)
+        }
+
         func flushCode() {
             let joined = currentCode.joined(separator: "\n")
             blocks.append(.code(id: nextID, language: currentLang, content: joined))
@@ -6972,27 +7343,99 @@ enum MarkdownBlockParser {
             currentLang = ""
         }
 
-        for line in lines {
+        func parseTableRow(_ line: String) -> [String] {
+            var s = line.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("|") { s.removeFirst() }
+            if s.hasSuffix("|") { s.removeLast() }
+            return s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+
+        func isTableSeparator(_ line: String) -> Bool {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.contains("-") && t.contains("|") else { return false }
+            let allowed = CharacterSet(charactersIn: "|-: ")
+            return t.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
+
+        while idx < lines.count {
+            let line = lines[idx]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+
             if trimmed.hasPrefix("```") {
                 if inCode {
                     flushCode()
                     inCode = false
                 } else {
                     flushText()
+                    flushQuote()
                     currentLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                     inCode = true
                 }
-            } else if inCode {
-                currentCode.append(line)
-            } else {
-                currentText.append(line)
+                idx += 1
+                continue
             }
+
+            if inCode {
+                currentCode.append(line)
+                idx += 1
+                continue
+            }
+
+            if trimmed.contains("|"), idx + 1 < lines.count, isTableSeparator(lines[idx + 1]) {
+                flushText()
+                flushQuote()
+                let headers = parseTableRow(trimmed)
+                idx += 2
+                var rows: [[String]] = []
+                while idx < lines.count {
+                    let rowTrim = lines[idx].trimmingCharacters(in: .whitespaces)
+                    guard rowTrim.contains("|") && !rowTrim.hasPrefix("```") else { break }
+                    rows.append(parseTableRow(rowTrim))
+                    idx += 1
+                }
+                blocks.append(.table(id: nextID, headers: headers, rows: rows))
+                nextID += 1
+                continue
+            }
+
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                flushText()
+                let body = trimmed.hasPrefix("> ") ? String(trimmed.dropFirst(2)) : ""
+                currentQuote.append(body)
+                idx += 1
+                continue
+            } else if !currentQuote.isEmpty {
+                flushQuote()
+            }
+
+            if trimmed.hasPrefix("### ") {
+                flushText()
+                blocks.append(.heading(id: nextID, level: 3, content: String(trimmed.dropFirst(4))))
+                nextID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("## ") {
+                flushText()
+                blocks.append(.heading(id: nextID, level: 2, content: String(trimmed.dropFirst(3))))
+                nextID += 1
+                idx += 1
+                continue
+            } else if trimmed.hasPrefix("# ") {
+                flushText()
+                blocks.append(.heading(id: nextID, level: 1, content: String(trimmed.dropFirst(2))))
+                nextID += 1
+                idx += 1
+                continue
+            }
+
+            currentText.append(line)
+            idx += 1
         }
 
         if inCode {
             flushCode()
         } else {
+            flushQuote()
             flushText()
         }
 
@@ -7000,7 +7443,7 @@ enum MarkdownBlockParser {
     }
 }
 
-// MARK: - Rich Markdown + Copyable Code Block Renderer
+// MARK: - Rich Markdown + Table + Quote + Copyable Code Block Renderer (v8.0)
 private struct RichMessageContentView: View {
     let text: String
     let isUser: Bool
@@ -7019,6 +7462,30 @@ private struct RichMessageContentView: View {
                         .font(.subheadline)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
+
+                case .heading(_, let level, let content):
+                    inlineMarkdownText(content)
+                        .font(level == 1 ? .headline.bold() : (level == 2 ? .subheadline.bold() : .subheadline.weight(.semibold)))
+                        .textSelection(.enabled)
+                        .padding(.top, 2)
+
+                case .quote(_, let content):
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.accentColor.opacity(0.65))
+                            .frame(width: 3)
+                        inlineMarkdownText(content)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                case .table(_, let headers, let rows):
+                    MarkdownTableCard(headers: headers, rows: rows)
 
                 case .code(_, let language, let code):
                     CodeBlockCard(
@@ -7043,6 +7510,50 @@ private struct RichMessageContentView: View {
             Text(attributed)
         } else {
             Text(raw)
+        }
+    }
+}
+
+private struct MarkdownTableCard: View {
+    let headers: [String]
+    let rows: [[String]]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 0) {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
+                        Text(h)
+                            .font(.caption.weight(.bold))
+                            .frame(minWidth: 96, maxWidth: 180, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                    }
+                }
+                .background(Color.primary.opacity(0.06))
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                    Divider().opacity(0.35)
+                    HStack(spacing: 0) {
+                        ForEach(Array(headers.indices), id: \.self) { cIdx in
+                            let cell = cIdx < row.count ? row[cIdx] : ""
+                            Text(cell)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 96, maxWidth: 180, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                        }
+                    }
+                    .background(rIdx % 2 == 1 ? Color.primary.opacity(0.025) : Color.clear)
+                }
+            }
+        }
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6)
         }
     }
 }
@@ -7124,6 +7635,7 @@ struct AIStudioTab: View {
 
     @State private var showModelPicker = false
     @State private var showHistorySheet = false
+    @State private var showPromptLibrary = false
     @State private var showPhotoPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isDropTargeted = false
@@ -7401,6 +7913,13 @@ struct AIStudioTab: View {
                             )
                         }
 
+                        Button {
+                            Haptics.light()
+                            showPromptLibrary = true
+                        } label: {
+                            Label("Thư viện lệnh AI (Mod & Debug)", systemImage: "text.book.closed")
+                        }
+
                         if workspace.summary != nil {
                             Menu {
                                 ForEach(AIModPreset.defaults) { preset in
@@ -7456,6 +7975,11 @@ struct AIStudioTab: View {
             .sheet(isPresented: $showHistorySheet) {
                 ChatHistorySheet(chat: chat)
             }
+            .sheet(isPresented: $showPromptLibrary) {
+                AIPromptLibrarySheet(hasOpenIPA: workspace.summary != nil) { selectedPrompt in
+                    chat.sendMessage(selectedPrompt)
+                }
+            }
             .sheet(item: Bindable(chat).previewQuickLookItem) { item in
                 QuickLookPreviewSheet(url: item.url)
                     .ignoresSafeArea()
@@ -7474,7 +7998,7 @@ struct AIStudioTab: View {
                         .foregroundStyle(.tint)
                         .symbolEffect(.pulse.byLayer)
 
-                    Text("AI Studio v7.1")
+                    Text("AI Studio v8.0")
                         .font(.title2.weight(.bold))
 
                     Text(
@@ -8729,6 +9253,25 @@ struct ChatHistorySheet: View {
     let chat: AIChatStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var searchText = ""
+    @State private var renamingSession: ChatSessionSummary?
+    @State private var renameText = ""
+
+    private var displayedSessions: [ChatSessionSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = q.isEmpty
+            ? chat.sessionSummaries
+            : chat.sessionSummaries.filter {
+                $0.title.localizedCaseInsensitiveContains(q) || $0.preview.localizedCaseInsensitiveContains(q)
+            }
+        return filtered.sorted { a, b in
+            let pa = chat.isSessionPinned(a.id)
+            let pb = chat.isSessionPinned(b.id)
+            if pa != pb { return pa }
+            return a.updatedAt > b.updatedAt
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -8740,7 +9283,8 @@ struct ChatHistorySheet: View {
                     )
                 } else {
                     List {
-                        ForEach(chat.sessionSummaries) { session in
+                        ForEach(displayedSessions) { session in
+                            let pinned = chat.isSessionPinned(session.id)
                             Button {
                                 Task {
                                     await chat.switchToSession(id: session.id)
@@ -8750,6 +9294,11 @@ struct ChatHistorySheet: View {
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
+                                            if pinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Color.orange)
+                                            }
                                             Text(session.title)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.primary)
@@ -8779,6 +9328,32 @@ struct ChatHistorySheet: View {
                                 }
                                 .padding(.vertical, 2)
                             }
+                            .contextMenu {
+                                Button {
+                                    chat.togglePinSession(id: session.id)
+                                } label: {
+                                    Label(pinned ? "Bỏ ghim" : "Ghim lên đầu", systemImage: pinned ? "pin.slash" : "pin")
+                                }
+                                Button {
+                                    renamingSession = session
+                                    renameText = session.title
+                                } label: {
+                                    Label("Đổi tên phiên", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    chat.deleteSession(id: session.id)
+                                } label: {
+                                    Label("Xóa phiên", systemImage: "trash")
+                                }
+                            }
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    chat.togglePinSession(id: session.id)
+                                } label: {
+                                    Label(pinned ? "Bỏ ghim" : "Ghim", systemImage: pinned ? "pin.slash" : "pin")
+                                }
+                                .tint(.orange)
+                            }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     chat.deleteSession(id: session.id)
@@ -8792,6 +9367,7 @@ struct ChatHistorySheet: View {
             }
             .navigationTitle("Lịch sử trò chuyện")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "Tìm cuộc trò chuyện...")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -8805,6 +9381,19 @@ struct ChatHistorySheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { dismiss() }
                 }
+            }
+            .alert("Đổi tên cuộc trò chuyện", isPresented: Binding(
+                get: { renamingSession != nil },
+                set: { if !$0 { renamingSession = nil } }
+            )) {
+                TextField("Tên mới", text: $renameText)
+                Button("Lưu") {
+                    if let target = renamingSession {
+                        chat.renameSession(id: target.id, to: renameText)
+                    }
+                    renamingSession = nil
+                }
+                Button("Hủy", role: .cancel) { renamingSession = nil }
             }
         }
     }
@@ -9076,6 +9665,10 @@ struct AIModelSelectorSheet: View {
 struct IPAOverviewTab: View {
     let store: IPAWorkspaceStore
     let certs: CertificateStore
+    let sourceStore: IPASourceStore
+    let tweakVault: TweakVaultStore
+    let projectsStore: WorkspaceProjectsStore
+    let recipeStore: ModRecipeStore
 
     @State private var editName = ""
     @State private var editBundleID = ""
@@ -9231,7 +9824,12 @@ struct IPAOverviewTab: View {
                                     LabeledContent("SDK / MinOS", value: "iOS \(sdk) / \(m.minOSVersion ?? "N/A")")
                                 }
                                 NavigationLink {
-                                    DylibListView(machO: m)
+                                    MachODeepInspectorView(store: store, binaryURL: m.executableURL)
+                                } label: {
+                                    LabeledContent("Soi sâu Mach-O, ObjC & Hex", value: "Mở")
+                                }
+                                NavigationLink {
+                                    InteractiveDylibListView(store: store, machO: m)
                                 } label: {
                                     LabeledContent("Thư viện Dylib", value: "\(m.injectedDylibs.count) nhúng • \(m.linkedDylibs.count) tổng")
                                 }
@@ -9239,6 +9837,11 @@ struct IPAOverviewTab: View {
                                     FrameworksManagerView(store: store)
                                 } label: {
                                     LabeledContent("Quản lý Frameworks", value: "\(sum.frameworkNames.count) mục")
+                                }
+                                NavigationLink {
+                                    IPASecurityAuditView(store: store)
+                                } label: {
+                                    LabeledContent("Kiểm toán Bảo mật & Quyền", value: "Quét")
                                 }
                                 NavigationLink {
                                     EntitlementsViewer(store: store, xml: m.entitlementsXML)
@@ -9278,6 +9881,12 @@ struct IPAOverviewTab: View {
                             }
 
                             NavigationLink {
+                                VisualPlistTreeEditorView(plistURL: sum.infoPlistURL, store: store)
+                            } label: {
+                                Label("Sửa Info.plist dạng Cây trực quan", systemImage: "list.bullet.indent")
+                            }
+
+                            NavigationLink {
                                 URLSchemesEditorView(store: store)
                             } label: {
                                 LabeledContent("Trình sửa URL Schemes", value: "\(sum.urlSchemeCount)")
@@ -9299,12 +9908,50 @@ struct IPAOverviewTab: View {
                             }
                         }
 
-                        Section("Công cụ Mod v7.1") {
+                        Section("Công cụ Mod & Mở rộng") {
+                            NavigationLink {
+                                TweakVaultView(tweakVault: tweakVault, workspace: store)
+                            } label: {
+                                LabeledContent("Kho Tweak (.deb / .dylib)", value: "\(tweakVault.tweaks.count)")
+                            }
+
+                            NavigationLink {
+                                ModRecipesView(recipeStore: recipeStore, workspace: store)
+                            } label: {
+                                LabeledContent("Công thức Mod tự động", value: "\(recipeStore.allRecipes.count)")
+                            }
+
+                            NavigationLink {
+                                AppIconStudioView(store: store)
+                            } label: {
+                                Label("Thiết kế App Icon & Nhãn Clone", systemImage: "paintbrush.pointed")
+                            }
+
+                            if sum.hasPlugIns {
+                                NavigationLink {
+                                    PlugInsManagerView(store: store)
+                                } label: {
+                                    LabeledContent("Quản lý PlugIns (.appex)", value: "\(sum.pluginNames.count)")
+                                }
+                            }
+
+                            NavigationLink {
+                                IPAStorageBreakdownView(store: store)
+                            } label: {
+                                Label("Phân tích Dung lượng & Thu gọn", systemImage: "chart.pie")
+                            }
+
+                            NavigationLink {
+                                IPADiffViewer(store: store)
+                            } label: {
+                                Label("So sánh thay đổi với bản gốc (Diff)", systemImage: "arrow.left.arrow.right")
+                            }
+
                             Button {
                                 Haptics.light()
                                 showDylibInjectDialog = true
                             } label: {
-                                Label("Inject .dylib vào Mach-O", systemImage: "syringe")
+                                Label("Inject nhanh 1 tệp .dylib", systemImage: "syringe")
                             }
 
                             Button {
@@ -9365,11 +10012,28 @@ struct IPAOverviewTab: View {
                             }
                         }
 
-                        Section("Kho IPA đã đóng gói") {
+                        Section("Kho Nguồn, Dự án & Bản đã đóng gói") {
+                            NavigationLink {
+                                IPARepoHubView(sourceStore: sourceStore, workspaceStore: store)
+                            } label: {
+                                LabeledContent(
+                                    "Kho Nguồn IPA & Tải về",
+                                    value: sourceStore.activeDownloadCount > 0
+                                        ? "Đang tải (\(sourceStore.activeDownloadCount))"
+                                        : "\(sourceStore.sources.count) nguồn"
+                                )
+                            }
+
+                            NavigationLink {
+                                WorkspaceProjectsView(projectsStore: projectsStore, workspace: store)
+                            } label: {
+                                LabeledContent("Dự án Workspace đã lưu", value: "\(projectsStore.projects.count)")
+                            }
+
                             NavigationLink {
                                 ExportedIPAsView(store: store)
                             } label: {
-                                LabeledContent("Các bản IPA đã tạo", value: "\(store.exportedIPAs.count) tệp")
+                                LabeledContent("Kho IPA đã đóng gói", value: "\(store.exportedIPAs.count) tệp")
                             }
                         }
 
@@ -9415,9 +10079,9 @@ struct IPAOverviewTab: View {
                     }
                 } else {
                     ContentUnavailableView {
-                        Label("IPA Studio v7.1", systemImage: "shippingbox.and.arrow.backward")
+                        Label("IPA Studio v8.0", systemImage: "shippingbox.and.arrow.backward")
                     } description: {
-                        Text("Nhập file .ipa để phân tích, mod bằng AI và cài thẳng ứng dụng về máy với chứng chỉ .p12 + .mobileprovision.")
+                        Text("Nhập file .ipa từ máy, tải từ Kho Nguồn Repo, tiêm .deb/.dylib, phân tích Mach-O & cài thẳng về máy.")
                     } actions: {
                         VStack(spacing: 10) {
                             Button {
@@ -9433,20 +10097,41 @@ struct IPAOverviewTab: View {
                             .buttonBorderShape(.capsule)
                             .controlSize(.large)
 
-                            Button {
-                                Haptics.light()
-                                certs.openCertificateManager()
-                            } label: {
-                                Label(
-                                    certs.hasUsableCertificate
-                                        ? "Chứng chỉ: \(certs.activeCertificate?.displayName ?? "Sẵn sàng")"
-                                        : "Nhập chứng chỉ (.p12 & .mobi)",
-                                    systemImage: certs.hasUsableCertificate ? "checkmark.seal.fill" : "signature"
-                                )
-                                .font(.subheadline.weight(.semibold))
+                            HStack(spacing: 10) {
+                                NavigationLink {
+                                    IPARepoHubView(sourceStore: sourceStore, workspaceStore: store)
+                                } label: {
+                                    Label("Kho Nguồn IPA", systemImage: "globe")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
+
+                                Button {
+                                    Haptics.light()
+                                    certs.openCertificateManager()
+                                } label: {
+                                    Label(
+                                        certs.hasUsableCertificate ? "Chứng chỉ OK" : "Chứng chỉ",
+                                        systemImage: certs.hasUsableCertificate ? "checkmark.seal.fill" : "signature"
+                                    )
+                                    .font(.subheadline.weight(.semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
                             }
-                            .buttonStyle(.glass)
-                            .buttonBorderShape(.capsule)
+
+                            if !projectsStore.projects.isEmpty || !store.exportedIPAs.isEmpty {
+                                NavigationLink {
+                                    WorkspaceProjectsView(projectsStore: projectsStore, workspace: store)
+                                } label: {
+                                    Label("Mở Dự án đã lưu (\(projectsStore.projects.count))", systemImage: "square.stack.3d.up")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 2)
+                            }
                         }
                     }
                 }
@@ -9639,6 +10324,7 @@ struct FrameworksManagerView: View {
 
 struct ExportedIPAsView: View {
     let store: IPAWorkspaceStore
+    @State private var inspectingItem: ExportedIPAItem?
 
     var body: some View {
         List {
@@ -9646,33 +10332,40 @@ struct ExportedIPAsView: View {
                 ContentUnavailableView(
                     "Chưa có IPA nào được xuất",
                     systemImage: "tray",
-                    description: Text("Các bản .ipa bạn đóng gói sẽ được lưu lại tại đây để chia sẻ bất cứ lúc nào.")
+                    description: Text("Các bản .ipa bạn đóng gói sẽ được lưu lại tại đây để cài lại, mở lại hoặc chia sẻ bất cứ lúc nào.")
                 )
             } else {
                 ForEach(store.exportedIPAs) { item in
-                    HStack(spacing: 12) {
-                        Image(systemName: "shippingbox.fill")
-                            .font(.title3)
-                            .foregroundStyle(Color.blue)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.fileName)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Text("\(item.formattedSize) • \(item.createdAt.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    Button {
+                        Haptics.light()
+                        inspectingItem = item
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "shippingbox.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.blue)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.fileName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("\(item.formattedSize) • \(item.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                Haptics.light()
+                                NativeShareHelper.share(url: item.url)
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
                         }
-                        Spacer(minLength: 0)
-                        Button {
-                            Haptics.light()
-                            NativeShareHelper.share(url: item.url)
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
                     }
+                    .buttonStyle(.plain)
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             store.deleteExportedIPA(item)
@@ -9693,6 +10386,9 @@ struct ExportedIPAsView: View {
                     }
                 }
             }
+        }
+        .sheet(item: $inspectingItem) { item in
+            ExportedIPADetailSheet(item: item, store: store)
         }
         .onAppear {
             store.refreshExportedIPAs()
@@ -10070,6 +10766,17 @@ struct FolderBrowserView: View {
             }
         }
         .toolbar {
+            if isRoot {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        IPAContentGrepView(store: store)
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
+                    .accessibilityLabel("Tìm nội dung trong toàn bộ IPA")
+                }
+            }
+
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
@@ -10279,6 +10986,28 @@ struct FileDetailEditorView: View {
                         }
                     }
 
+                    if node.url.pathExtension.lowercased() == "plist" {
+                        NavigationLink {
+                            VisualPlistTreeEditorView(plistURL: node.url, store: store)
+                        } label: {
+                            Label("Sửa dạng Cây Plist trực quan", systemImage: "list.bullet.indent")
+                        }
+                    }
+
+                    if node.url.pathExtension.lowercased() == "strings" {
+                        NavigationLink {
+                            StringsFileEditorView(fileURL: node.url, store: store)
+                        } label: {
+                            Label("Sửa Bản dịch (.strings)", systemImage: "character.book.closed")
+                        }
+                    }
+
+                    NavigationLink {
+                        StreamingHexEditorView(fileURL: node.url, title: node.name, store: store)
+                    } label: {
+                        Label("Xem & Vá Hex (4KB/trang)", systemImage: "number.square")
+                    }
+
                     Button {
                         Haptics.light()
                         quickLookItem = QuickLookItem(url: node.url)
@@ -10459,6 +11188,23 @@ struct APISettingsTab: View {
                         Label(
                             certs.certificates.isEmpty ? "Nhập chứng chỉ (.p12 + .mobileprovision)" : "Quản lý kho chứng chỉ (\(certs.certificates.count))",
                             systemImage: "signature"
+                        )
+                    }
+
+                    if let active = certs.activeCertificate {
+                        NavigationLink {
+                            CertCrossMatchDetailView(profile: active)
+                        } label: {
+                            Label("Đối chiếu X.509 (.p12 ↔ Profile)", systemImage: "checkmark.shield")
+                        }
+                    }
+
+                    NavigationLink {
+                        CustomEntitlementsEditorView(store: workspace, certs: certs)
+                    } label: {
+                        LabeledContent(
+                            "Entitlements tùy chỉnh",
+                            value: workspace.useCustomEntitlementsOnSign ? "Đang bật" : "Mặc định"
                         )
                     }
 
@@ -10702,20 +11448,49 @@ struct ContentView: View {
     @State private var apiConfigStore: APIConfigStore
     @State private var certificateStore: CertificateStore
     @State private var chatStore: AIChatStore
+    @State private var sourceStore: IPASourceStore
+    @State private var tweakVaultStore: TweakVaultStore
+    @State private var projectsStore: WorkspaceProjectsStore
+    @State private var recipeStore: ModRecipeStore
     @State private var selectedTab: Int = 0
 
     init() {
         let ws = IPAWorkspaceStore()
         let api = APIConfigStore()
         let certs = CertificateStore()
+        let sources = IPASourceStore()
+        let tweaks = TweakVaultStore()
+        let projects = WorkspaceProjectsStore()
+        let recipes = ModRecipeStore()
+
         certs.onNotifyToast = { [weak ws] text, isError in
             ws?.showToast(text, isError: isError)
         }
+        sources.onNotifyToast = { [weak ws] text, isError in
+            ws?.showToast(text, isError: isError)
+        }
+        sources.onImportDownloadedIPA = { [weak ws] localURL in
+            ws?.importIPA(from: localURL)
+        }
+        tweaks.onNotifyToast = { [weak ws] text, isError in
+            ws?.showToast(text, isError: isError)
+        }
+        projects.onNotifyToast = { [weak ws] text, isError in
+            ws?.showToast(text, isError: isError)
+        }
+        recipes.onNotifyToast = { [weak ws] text, isError in
+            ws?.showToast(text, isError: isError)
+        }
+
         let chat = AIChatStore(workspace: ws, config: api)
         _workspaceStore = State(initialValue: ws)
         _apiConfigStore = State(initialValue: api)
         _certificateStore = State(initialValue: certs)
         _chatStore = State(initialValue: chat)
+        _sourceStore = State(initialValue: sources)
+        _tweakVaultStore = State(initialValue: tweaks)
+        _projectsStore = State(initialValue: projects)
+        _recipeStore = State(initialValue: recipes)
     }
 
     var body: some View {
@@ -10724,7 +11499,11 @@ struct ContentView: View {
                 Tab("IPA", systemImage: "shippingbox.fill", value: 0) {
                     IPAOverviewTab(
                         store: workspaceStore,
-                        certs: certificateStore
+                        certs: certificateStore,
+                        sourceStore: sourceStore,
+                        tweakVault: tweakVaultStore,
+                        projectsStore: projectsStore,
+                        recipeStore: recipeStore
                     )
                 }
 
@@ -10810,6 +11589,9 @@ struct ContentView: View {
             if ext == "ipa" {
                 selectedTab = 0
                 workspaceStore.importIPA(from: url)
+            } else if ext == "deb" || ext == "dylib" {
+                selectedTab = 0
+                tweakVaultStore.importTweakFiles([url])
             } else if ext == "p12" || ext == "mobileprovision" {
                 certificateStore.openCertificateManager()
                 workspaceStore.showToast("Mở kho chứng chỉ để nhập \(url.lastPathComponent)")
@@ -10820,4 +11602,7953 @@ struct ContentView: View {
         }
     }
 }
-// === HẾT PHẦN 5/5 — HOÀN TẤT TUEEHUB IPA STUDIO v7.1 ===
+
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE A: IPA REPO HUB (ALTSTORE / ESIGN / SCARLET)
+// & RESUMABLE BACKGROUND-SAFE IPA DOWNLOAD MANAGER
+// ============================================================================
+
+// MARK: - IPA Source / Repository Models (AltStore, SideStore, Feather, ESign, Scarlet)
+struct IPARepoAppVersion: Identifiable, Codable, Hashable, Sendable {
+    var id: String { "\(version)_\(downloadURL)" }
+    let version: String
+    let date: String?
+    let localizedDescription: String?
+    let downloadURL: String
+    let size: Int64?
+    let minOSVersion: String?
+    let sha256: String?
+
+    var formattedSize: String {
+        guard let size, size > 0 else { return "Chưa rõ" }
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+}
+
+struct IPARepoApp: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let bundleIdentifier: String
+    let developerName: String
+    let subtitle: String
+    let localizedDescription: String
+    let iconURL: String?
+    let tintColorHex: String?
+    let version: String
+    let versionDate: String?
+    let downloadURL: String
+    let size: Int64?
+    let category: String
+    let sourceName: String
+    let sourceURL: String
+    let versions: [IPARepoAppVersion]
+
+    var formattedSize: String {
+        guard let size, size > 0 else { return "IPA" }
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+
+    var allVersions: [IPARepoAppVersion] {
+        if !versions.isEmpty { return versions }
+        guard !downloadURL.isEmpty else { return [] }
+        return [
+            IPARepoAppVersion(
+                version: version,
+                date: versionDate,
+                localizedDescription: localizedDescription,
+                downloadURL: downloadURL,
+                size: size,
+                minOSVersion: nil,
+                sha256: nil
+            )
+        ]
+    }
+}
+
+struct IPARepoSource: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var url: String
+    var name: String
+    var subtitle: String
+    var identifier: String
+    var iconURL: String?
+    var website: String?
+    var appCount: Int
+    var lastUpdated: Date?
+    var lastError: String?
+    var isEnabled: Bool
+
+    init(
+        id: UUID = UUID(),
+        url: String,
+        name: String = "",
+        subtitle: String = "",
+        identifier: String = "",
+        iconURL: String? = nil,
+        website: String? = nil,
+        appCount: Int = 0,
+        lastUpdated: Date? = nil,
+        lastError: String? = nil,
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.url = url
+        self.name = name
+        self.subtitle = subtitle
+        self.identifier = identifier
+        self.iconURL = iconURL
+        self.website = website
+        self.appCount = appCount
+        self.lastUpdated = lastUpdated
+        self.lastError = lastError
+        self.isEnabled = isEnabled
+    }
+}
+
+struct IPARepoParseOutput: Sendable {
+    let sourceName: String
+    let subtitle: String
+    let identifier: String
+    let iconURL: String?
+    let website: String?
+    let apps: [IPARepoApp]
+}
+
+// MARK: - Universal AltStore / ESign / Scarlet / Feather JSON Parser
+enum IPASourceParser {
+    /// Giải mã chuỗi nhiều link hoặc chuỗi base64 dạng `source[...]` của ESign/Feather
+    static func extractSourceURLs(from rawInput: String) -> [String] {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var candidateText = trimmed
+        if trimmed.hasPrefix("source[") && trimmed.hasSuffix("]") {
+            let inner = String(trimmed.dropFirst(7).dropLast(1))
+            if let decoded = decodeESignSourceBlob(inner) {
+                candidateText = decoded
+            }
+        } else if !trimmed.contains("://"), let decoded = decodeESignSourceBlob(trimmed), decoded.contains("://") {
+            candidateText = decoded
+        }
+
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;"))
+        let tokens = candidateText.components(separatedBy: separators)
+        var urls: [String] = []
+        var seen: Set<String> = []
+
+        for token in tokens {
+            let clean = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>[]()"))
+            guard let parsed = URL(string: clean),
+                  let scheme = parsed.scheme?.lowercased(),
+                  (scheme == "https" || scheme == "http"),
+                  parsed.host != nil else { continue }
+            if !seen.contains(clean) {
+                seen.insert(clean)
+                urls.append(clean)
+            }
+        }
+        return urls
+    }
+
+    private static func decodeESignSourceBlob(_ encoded: String) -> String? {
+        let cleaned = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        var padded = cleaned
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = padded.count % 4
+        if remainder > 0 {
+            padded += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let data = Data(base64Encoded: padded),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+
+    /// Parse linh hoạt mọi chuẩn JSON phổ biến: AltStore v1/v2, SideStore, ESign, Scarlet, TrollApps
+    static func parse(data: Data, sourceURL: String) throws -> IPARepoParseOutput {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(
+                domain: "IPASourceParser",
+                code: 422,
+                userInfo: [NSLocalizedDescriptionKey: "Dữ liệu nguồn không phải định dạng JSON Object hợp lệ."]
+            )
+        }
+
+        let fallbackHost = URL(string: sourceURL)?.host ?? "IPA Repo"
+        let metaDict = (root["META"] as? [String: Any]) ?? [:]
+        let repoName = firstNonEmptyString(
+            root["name"] as? String,
+            root["title"] as? String,
+            metaDict["repoName"] as? String,
+            fallbackHost
+        ) ?? fallbackHost
+        let repoSubtitle = firstNonEmptyString(
+            root["subtitle"] as? String,
+            root["description"] as? String,
+            metaDict["repoDescription"] as? String
+        ) ?? ""
+        let repoIdentifier = firstNonEmptyString(
+            root["identifier"] as? String,
+            sourceURL
+        ) ?? sourceURL
+        let repoIcon = firstNonEmptyString(
+            root["iconURL"] as? String,
+            root["icon"] as? String,
+            metaDict["repoIcon"] as? String
+        )
+        let repoWebsite = firstNonEmptyString(
+            root["website"] as? String,
+            root["homePage"] as? String
+        )
+
+        var parsedApps: [IPARepoApp] = []
+
+        if let rawApps = root["apps"] as? [[String: Any]] {
+            for (idx, item) in rawApps.enumerated() {
+                if let app = parseSingleApp(item, index: idx, categoryOverride: nil, sourceName: repoName, sourceURL: sourceURL) {
+                    parsedApps.append(app)
+                }
+            }
+        } else {
+            // Hỗ trợ cấu trúc Scarlet (các key top-level là tên danh mục chứa mảng app)
+            let reservedKeys: Set<String> = ["META", "news", "userInfo", "featuredApps"]
+            for (key, value) in root where !reservedKeys.contains(key) {
+                if let categoryArray = value as? [[String: Any]] {
+                    for (idx, item) in categoryArray.enumerated() {
+                        if let app = parseSingleApp(item, index: idx, categoryOverride: key, sourceName: repoName, sourceURL: sourceURL) {
+                            parsedApps.append(app)
+                        }
+                    }
+                }
+            }
+        }
+
+        let sortedApps = parsedApps.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+
+        return IPARepoParseOutput(
+            sourceName: repoName,
+            subtitle: repoSubtitle,
+            identifier: repoIdentifier,
+            iconURL: repoIcon,
+            website: repoWebsite,
+            apps: sortedApps
+        )
+    }
+
+    private static func parseSingleApp(
+        _ dict: [String: Any],
+        index: Int,
+        categoryOverride: String?,
+        sourceName: String,
+        sourceURL: String
+    ) -> IPARepoApp? {
+        let name = firstNonEmptyString(
+            dict["name"] as? String,
+            dict["title"] as? String,
+            dict["appName"] as? String
+        ) ?? ""
+        guard !name.isEmpty else { return nil }
+
+        let bundleID = firstNonEmptyString(
+            dict["bundleIdentifier"] as? String,
+            dict["bundleID"] as? String,
+            dict["bundleId"] as? String,
+            dict["bundle"] as? String
+        ) ?? "unknown.\(index)"
+
+        let developer = firstNonEmptyString(
+            dict["developerName"] as? String,
+            dict["dev"] as? String,
+            dict["author"] as? String
+        ) ?? sourceName
+
+        let subtitle = firstNonEmptyString(
+            dict["subtitle"] as? String,
+            dict["shortDescription"] as? String
+        ) ?? ""
+
+        let description = firstNonEmptyString(
+            dict["localizedDescription"] as? String,
+            dict["description"] as? String,
+            dict["versionDescription"] as? String,
+            subtitle
+        ) ?? ""
+
+        let iconURL = firstNonEmptyString(
+            dict["iconURL"] as? String,
+            dict["icon"] as? String
+        )
+        let tintHex = dict["tintColor"] as? String
+        let category = categoryOverride
+            ?? firstNonEmptyString(dict["category"] as? String, dict["type"] as? String)
+            ?? "Ứng dụng"
+
+        var versions: [IPARepoAppVersion] = []
+        if let rawVersions = dict["versions"] as? [[String: Any]] {
+            for v in rawVersions {
+                guard let vURL = firstNonEmptyString(
+                    v["downloadURL"] as? String,
+                    v["down"] as? String,
+                    v["url"] as? String
+                ), !vURL.isEmpty else { continue }
+
+                let vStr = firstNonEmptyString(v["version"] as? String, v["buildVersion"] as? String) ?? "1.0"
+                let vDate = v["date"] as? String
+                let vDesc = v["localizedDescription"] as? String
+                let vSize = parseInt64(v["size"])
+                let vMinOS = v["minOSVersion"] as? String
+                let vSHA = v["sha256"] as? String
+                versions.append(IPARepoAppVersion(
+                    version: vStr,
+                    date: vDate,
+                    localizedDescription: vDesc,
+                    downloadURL: vURL,
+                    size: vSize,
+                    minOSVersion: vMinOS,
+                    sha256: vSHA
+                ))
+            }
+        }
+
+        let topDownload = firstNonEmptyString(
+            dict["downloadURL"] as? String,
+            dict["down"] as? String,
+            dict["ipaURL"] as? String,
+            dict["url"] as? String,
+            versions.first?.downloadURL
+        ) ?? ""
+        guard !topDownload.isEmpty else { return nil }
+
+        let topVersion = firstNonEmptyString(
+            dict["version"] as? String,
+            versions.first?.version
+        ) ?? "1.0"
+        let topDate = firstNonEmptyString(
+            dict["versionDate"] as? String,
+            versions.first?.date
+        )
+        let topSize = parseInt64(dict["size"]) ?? versions.first?.size
+
+        let uniqueID = "\(sourceURL)|\(bundleID)|\(name)|\(index)"
+        return IPARepoApp(
+            id: uniqueID,
+            name: name,
+            bundleIdentifier: bundleID,
+            developerName: developer,
+            subtitle: subtitle,
+            localizedDescription: description,
+            iconURL: iconURL,
+            tintColorHex: tintHex,
+            version: topVersion,
+            versionDate: topDate,
+            downloadURL: topDownload,
+            size: topSize,
+            category: category,
+            sourceName: sourceName,
+            sourceURL: sourceURL,
+            versions: versions
+        )
+    }
+
+    private static func firstNonEmptyString(_ values: String?...) -> String? {
+        for v in values {
+            if let s = v?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        return nil
+    }
+
+    private static func parseInt64(_ raw: Any?) -> Int64? {
+        if let i = raw as? Int64 { return i }
+        if let i = raw as? Int { return Int64(i) }
+        if let d = raw as? Double { return Int64(d) }
+        if let s = raw as? String, let parsed = Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return parsed
+        }
+        return nil
+    }
+}
+
+// MARK: - Resumable IPA Download Task Model & Delegate
+enum DownloadJobStatus: String, Sendable {
+    case queued = "Đang chờ"
+    case downloading = "Đang tải"
+    case paused = "Tạm dừng"
+    case verifying = "Đang kiểm tra"
+    case completed = "Hoàn tất"
+    case failed = "Lỗi tải"
+}
+
+@Observable
+@MainActor
+final class IPADownloadJob: Identifiable {
+    let id: UUID
+    let title: String
+    let version: String
+    let sourceURLString: String
+    let expectedSHA256: String?
+    let autoOpenInWorkspace: Bool
+
+    var status: DownloadJobStatus = .queued
+    var progress: Double = 0
+    var downloadedBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+    var speedBytesPerSec: Double = 0
+    var errorMessage: String?
+    var savedLocalURL: URL?
+
+    @ObservationIgnored var resumeData: Data?
+    @ObservationIgnored var lastSampleTime: Date = Date()
+    @ObservationIgnored var lastSampleBytes: Int64 = 0
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        version: String,
+        sourceURLString: String,
+        expectedSHA256: String? = nil,
+        autoOpenInWorkspace: Bool = true
+    ) {
+        self.id = id
+        self.title = title
+        self.version = version
+        self.sourceURLString = sourceURLString
+        self.expectedSHA256 = expectedSHA256
+        self.autoOpenInWorkspace = autoOpenInWorkspace
+    }
+
+    var formattedProgress: String {
+        let dl = ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
+        if totalBytes > 0 {
+            let tot = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            return "\(dl) / \(tot)"
+        }
+        return dl
+    }
+
+    var formattedSpeed: String {
+        guard speedBytesPerSec > 1024 else { return "" }
+        let spd = ByteCountFormatter.string(fromByteCount: Int64(speedBytesPerSec), countStyle: .file)
+        return "\(spd)/s"
+    }
+
+    var formattedETA: String {
+        guard totalBytes > downloadedBytes, speedBytesPerSec > 1024 else { return "" }
+        let remainSec = Double(totalBytes - downloadedBytes) / speedBytesPerSec
+        if remainSec < 60 { return "\(max(1, Int(remainSec)))s" }
+        let mins = Int(remainSec) / 60
+        let secs = Int(remainSec) % 60
+        return "\(mins)p \(secs)s"
+    }
+}
+
+private final class IPADownloadSessionProxy: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    var onProgress: ((Int, Int64, Int64) -> Void)?
+    var onFinished: ((Int, URL) -> Void)?
+    var onError: ((Int, Error, Data?) -> Void)?
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        onProgress?(downloadTask.taskIdentifier, totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let fm = FileManager.default
+        let tempCopy = fm.temporaryDirectory.appendingPathComponent("dl_\(UUID().uuidString).ipa")
+        do {
+            if fm.fileExists(atPath: tempCopy.path) { try? fm.removeItem(at: tempCopy) }
+            try fm.moveItem(at: location, to: tempCopy)
+            onFinished?(downloadTask.taskIdentifier, tempCopy)
+        } catch {
+            onError?(downloadTask.taskIdentifier, error, nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let error else { return }
+        let ns = error as NSError
+        let resume = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        onError?(task.taskIdentifier, error, resume)
+    }
+}
+
+// MARK: - Store 4 (v8.0): IPA Repo Hub & Download Manager Store
+@Observable
+@MainActor
+final class IPASourceStore {
+    var sources: [IPARepoSource] = []
+    var apps: [IPARepoApp] = []
+    var downloads: [IPADownloadJob] = []
+    var isRefreshing = false
+    var refreshProgressText = ""
+    var searchQuery = ""
+    var selectedSourceID: UUID? = nil
+
+    @ObservationIgnored private let proxy = IPADownloadSessionProxy()
+    @ObservationIgnored private var downloadSession: URLSession!
+    @ObservationIgnored private var taskMap: [Int: UUID] = [:]
+    @ObservationIgnored private var activeTasks: [UUID: URLSessionDownloadTask] = [:]
+    @ObservationIgnored var onImportDownloadedIPA: ((URL) -> Void)?
+    @ObservationIgnored var onNotifyToast: ((String, Bool) -> Void)?
+
+    private let fetchSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 45
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
+    nonisolated private static var storageDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("IPASources_v8", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    nonisolated private static var sourcesFileURL: URL {
+        storageDirectory.appendingPathComponent("sources.json")
+    }
+
+    nonisolated private static var cachedAppsFileURL: URL {
+        storageDirectory.appendingPathComponent("cached_apps.json")
+    }
+
+    nonisolated private static var downloadsDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("DownloadedIPAs_v8", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var activeDownloadCount: Int {
+        downloads.filter { $0.status == .downloading || $0.status == .queued || $0.status == .verifying }.count
+    }
+
+    var filteredApps: [IPARepoApp] {
+        var list = apps
+        if let srcID = selectedSourceID, let src = sources.first(where: { $0.id == srcID }) {
+            list = list.filter { $0.sourceURL == src.url }
+        }
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return list }
+        return list.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || $0.bundleIdentifier.localizedCaseInsensitiveContains(q)
+                || $0.developerName.localizedCaseInsensitiveContains(q)
+                || $0.subtitle.localizedCaseInsensitiveContains(q)
+                || $0.sourceName.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 1800
+        cfg.httpMaximumConnectionsPerHost = 3
+        self.downloadSession = URLSession(configuration: cfg, delegate: proxy, delegateQueue: nil)
+
+        proxy.onProgress = { [weak self] taskID, written, expected in
+            Task { @MainActor [weak self] in
+                self?.handleDownloadProgress(taskID: taskID, written: written, expected: expected)
+            }
+        }
+        proxy.onFinished = { [weak self] taskID, tempURL in
+            Task { @MainActor [weak self] in
+                self?.handleDownloadFinished(taskID: taskID, tempURL: tempURL)
+            }
+        }
+        proxy.onError = { [weak self] taskID, error, resumeData in
+            Task { @MainActor [weak self] in
+                self?.handleDownloadError(taskID: taskID, error: error, resumeData: resumeData)
+            }
+        }
+
+        Task { await loadPersistedState() }
+    }
+
+    private func loadPersistedState() async {
+        let (loadedSources, loadedApps) = await Task.detached(priority: .utility) { () -> ([IPARepoSource], [IPARepoApp]) in
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let srcs = (try? Data(contentsOf: Self.sourcesFileURL)).flatMap {
+                try? decoder.decode([IPARepoSource].self, from: $0)
+            } ?? []
+            let cached = (try? Data(contentsOf: Self.cachedAppsFileURL)).flatMap {
+                try? decoder.decode([IPARepoApp].self, from: $0)
+            } ?? []
+            return (srcs, cached)
+        }.value
+
+        sources = loadedSources
+        apps = loadedApps
+    }
+
+    private func persistState() {
+        let srcCopy = sources
+        let appsCopy = apps
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let sData = try? encoder.encode(srcCopy) {
+                try? sData.write(to: Self.sourcesFileURL, options: .atomic)
+            }
+            if let aData = try? encoder.encode(appsCopy) {
+                try? aData.write(to: Self.cachedAppsFileURL, options: .atomic)
+            }
+        }
+    }
+
+    func addSources(from rawInput: String) {
+        let extracted = IPASourceParser.extractSourceURLs(from: rawInput)
+        guard !extracted.isEmpty else {
+            Haptics.error()
+            onNotifyToast?("Không tìm thấy đường dẫn https:// hợp lệ.", true)
+            return
+        }
+
+        var addedCount = 0
+        for url in extracted {
+            if !sources.contains(where: { $0.url.caseInsensitiveCompare(url) == .orderedSame }) {
+                let host = URL(string: url)?.host ?? url
+                sources.append(IPARepoSource(url: url, name: host))
+                addedCount += 1
+            }
+        }
+
+        if addedCount > 0 {
+            persistState()
+            Haptics.success()
+            onNotifyToast?("Đã thêm \(addedCount) nguồn IPA — đang đồng bộ...", false)
+            refreshAllSources()
+        } else {
+            onNotifyToast?("Nguồn này đã tồn tại trong danh sách.", false)
+        }
+    }
+
+    func removeSource(_ source: IPARepoSource) {
+        sources.removeAll { $0.id == source.id }
+        apps.removeAll { $0.sourceURL == source.url }
+        if selectedSourceID == source.id { selectedSourceID = nil }
+        persistState()
+        Haptics.light()
+        onNotifyToast?("Đã xóa nguồn \(source.name)", false)
+    }
+
+    func toggleSourceEnabled(_ sourceID: UUID) {
+        guard let idx = sources.firstIndex(where: { $0.id == sourceID }) else { return }
+        sources[idx].isEnabled.toggle()
+        if !sources[idx].isEnabled {
+            let disabledURL = sources[idx].url
+            apps.removeAll { $0.sourceURL == disabledURL }
+        }
+        persistState()
+        if sources[idx].isEnabled {
+            refreshAllSources()
+        }
+    }
+
+    func refreshAllSources() {
+        let enabled = sources.filter(\.isEnabled)
+        guard !enabled.isEmpty else {
+            apps = []
+            persistState()
+            return
+        }
+        guard !isRefreshing else { return }
+
+        isRefreshing = true
+        refreshProgressText = "Đang đồng bộ \(enabled.count) nguồn..."
+        let session = fetchSession
+
+        Task {
+            var aggregatedApps: [IPARepoApp] = []
+            var updatedSources = sources
+
+            for (idx, src) in enabled.enumerated() {
+                refreshProgressText = "Đang tải \(idx + 1)/\(enabled.count): \(src.name)"
+                guard let url = URL(string: src.url) else {
+                    if let sIdx = updatedSources.firstIndex(where: { $0.id == src.id }) {
+                        updatedSources[sIdx].lastError = "URL không hợp lệ"
+                    }
+                    continue
+                }
+
+                do {
+                    var req = URLRequest(url: url)
+                    req.setValue("TueeHubIPAStudio/8.0", forHTTPHeaderField: "User-Agent")
+                    let (data, response) = try await session.data(for: req)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        throw NSError(
+                            domain: "IPASourceStore",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                        )
+                    }
+                    let parsed = try await Task.detached(priority: .userInitiated) {
+                        try IPASourceParser.parse(data: data, sourceURL: src.url)
+                    }.value
+
+                    aggregatedApps.append(contentsOf: parsed.apps)
+                    if let sIdx = updatedSources.firstIndex(where: { $0.id == src.id }) {
+                        updatedSources[sIdx].name = parsed.sourceName
+                        updatedSources[sIdx].subtitle = parsed.subtitle
+                        updatedSources[sIdx].identifier = parsed.identifier
+                        updatedSources[sIdx].iconURL = parsed.iconURL
+                        updatedSources[sIdx].website = parsed.website
+                        updatedSources[sIdx].appCount = parsed.apps.count
+                        updatedSources[sIdx].lastUpdated = Date()
+                        updatedSources[sIdx].lastError = nil
+                    }
+                } catch {
+                    if let sIdx = updatedSources.firstIndex(where: { $0.id == src.id }) {
+                        updatedSources[sIdx].lastError = error.localizedDescription
+                    }
+                }
+            }
+
+            sources = updatedSources
+            apps = aggregatedApps.sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+            isRefreshing = false
+            refreshProgressText = ""
+            persistState()
+            Haptics.light()
+        }
+    }
+
+    // MARK: - Download Manager Actions
+    func startDownload(
+        title: String,
+        version: String,
+        urlString: String,
+        expectedSHA256: String? = nil,
+        autoOpenInWorkspace: Bool = true
+    ) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              url.host != nil else {
+            Haptics.error()
+            onNotifyToast?("Đường dẫn tải .ipa không hợp lệ.", true)
+            return
+        }
+
+        let job = IPADownloadJob(
+            title: title.isEmpty ? (url.deletingPathExtension().lastPathComponent.isEmpty ? "App" : url.deletingPathExtension().lastPathComponent) : title,
+            version: version,
+            sourceURLString: trimmed,
+            expectedSHA256: expectedSHA256,
+            autoOpenInWorkspace: autoOpenInWorkspace
+        )
+        job.status = .downloading
+        downloads.insert(job, at: 0)
+
+        var req = URLRequest(url: url)
+        req.setValue("TueeHubIPAStudio/8.0", forHTTPHeaderField: "User-Agent")
+        let task = downloadSession.downloadTask(with: req)
+        taskMap[task.taskIdentifier] = job.id
+        activeTasks[job.id] = task
+        task.resume()
+        Haptics.light()
+        onNotifyToast?("Đang tải \(job.title)...", false)
+    }
+
+    func pauseDownload(jobID: UUID) {
+        guard let job = downloads.first(where: { $0.id == jobID }),
+              let task = activeTasks[jobID] else { return }
+        task.cancel { [weak self, weak job] resumeData in
+            Task { @MainActor in
+                job?.resumeData = resumeData
+                job?.status = .paused
+                job?.speedBytesPerSec = 0
+                self?.activeTasks.removeValue(forKey: jobID)
+            }
+        }
+        Haptics.light()
+    }
+
+    func resumeDownload(jobID: UUID) {
+        guard let job = downloads.first(where: { $0.id == jobID }) else { return }
+        job.errorMessage = nil
+        job.status = .downloading
+        job.lastSampleTime = Date()
+        job.lastSampleBytes = job.downloadedBytes
+
+        let task: URLSessionDownloadTask
+        if let resume = job.resumeData {
+            task = downloadSession.downloadTask(withResumeData: resume)
+            job.resumeData = nil
+        } else if let url = URL(string: job.sourceURLString) {
+            task = downloadSession.downloadTask(with: url)
+        } else {
+            job.status = .failed
+            job.errorMessage = "URL không hợp lệ"
+            return
+        }
+        taskMap[task.taskIdentifier] = job.id
+        activeTasks[job.id] = task
+        task.resume()
+        Haptics.light()
+    }
+
+    func cancelDownload(jobID: UUID) {
+        activeTasks[jobID]?.cancel()
+        activeTasks.removeValue(forKey: jobID)
+        downloads.removeAll { $0.id == jobID }
+        Haptics.light()
+    }
+
+    func clearFinishedDownloads() {
+        downloads.removeAll { $0.status == .completed || $0.status == .failed }
+        Haptics.light()
+    }
+
+    private func handleDownloadProgress(taskID: Int, written: Int64, expected: Int64) {
+        guard let jobID = taskMap[taskID],
+              let job = downloads.first(where: { $0.id == jobID }) else { return }
+        job.downloadedBytes = written
+        if expected > 0 {
+            job.totalBytes = expected
+            job.progress = min(max(Double(written) / Double(expected), 0), 1)
+        }
+        let now = Date()
+        let dt = now.timeIntervalSince(job.lastSampleTime)
+        if dt >= 0.45 {
+            let deltaBytes = written - job.lastSampleBytes
+            if deltaBytes >= 0 {
+                job.speedBytesPerSec = Double(deltaBytes) / dt
+            }
+            job.lastSampleTime = now
+            job.lastSampleBytes = written
+        }
+    }
+
+    private func handleDownloadFinished(taskID: Int, tempURL: URL) {
+        guard let jobID = taskMap.removeValue(forKey: taskID),
+              let job = downloads.first(where: { $0.id == jobID }) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return
+        }
+        activeTasks.removeValue(forKey: jobID)
+        job.status = .verifying
+        job.progress = 1.0
+        job.speedBytesPerSec = 0
+
+        let safeTitle = job.title
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        let versionPart = job.version.isEmpty ? "" : "_v\(job.version)"
+        let destURL = Self.downloadsDirectory.appendingPathComponent("\(safeTitle)\(versionPart).ipa")
+        let expectedSHA = job.expectedSHA256
+
+        Task {
+            do {
+                let verifiedURL = try await Task.detached(priority: .userInitiated) { () -> URL in
+                    let fm = FileManager.default
+                    // Kiểm tra chữ ký đầu file ZIP (PK\x03\x04)
+                    let handle = try FileHandle(forReadingFrom: tempURL)
+                    let header = (try? handle.read(upToCount: 4)) ?? Data()
+                    try? handle.close()
+                    guard header.count == 4 && header[0] == 0x50 && header[1] == 0x4B else {
+                        try? fm.removeItem(at: tempURL)
+                        throw NSError(
+                            domain: "IPASourceStore",
+                            code: 415,
+                            userInfo: [NSLocalizedDescriptionKey: "Tệp tải về không phải định dạng .ipa / ZIP hợp lệ (có thể link trả về trang HTML)."]
+                        )
+                    }
+
+                    if let expected = expectedSHA?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       expected.count == 64 {
+                        let actual = Self.computeFullSHA256(url: tempURL)
+                        if actual != expected {
+                            try? fm.removeItem(at: tempURL)
+                            throw NSError(
+                                domain: "IPASourceStore",
+                                code: 409,
+                                userInfo: [NSLocalizedDescriptionKey: "Sai mã kiểm tra SHA-256 — tệp tải về bị hỏng hoặc không khớp."]
+                            )
+                        }
+                    }
+
+                    if fm.fileExists(atPath: destURL.path) { try? fm.removeItem(at: destURL) }
+                    try fm.moveItem(at: tempURL, to: destURL)
+                    return destURL
+                }.value
+
+                job.savedLocalURL = verifiedURL
+                job.status = .completed
+                Haptics.success()
+                onNotifyToast?("Đã tải xong \(job.title)", false)
+                if job.autoOpenInWorkspace {
+                    onImportDownloadedIPA?(verifiedURL)
+                }
+            } catch {
+                job.status = .failed
+                job.errorMessage = error.localizedDescription
+                Haptics.error()
+                onNotifyToast?(error.localizedDescription, true)
+            }
+        }
+    }
+
+    private func handleDownloadError(taskID: Int, error: Error, resumeData: Data?) {
+        guard let jobID = taskMap.removeValue(forKey: taskID),
+              let job = downloads.first(where: { $0.id == jobID }) else { return }
+        activeTasks.removeValue(forKey: jobID)
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+            if job.status != .paused {
+                job.status = .paused
+            }
+            if let resumeData { job.resumeData = resumeData }
+            return
+        }
+        job.resumeData = resumeData
+        job.status = .failed
+        job.speedBytesPerSec = 0
+        job.errorMessage = error.localizedDescription
+        Haptics.error()
+    }
+
+    nonisolated private static func computeFullSHA256(url: URL) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = (try? handle.read(upToCount: 1_048_576)) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: - Minimalist UI: IPA Repo Hub, Source Manager & Direct Downloader
+struct IPARepoHubView: View {
+    let sourceStore: IPASourceStore
+    let workspaceStore: IPAWorkspaceStore
+
+    @State private var showAddSourceSheet = false
+    @State private var showDirectURLSheet = false
+    @State private var showManageSourcesSheet = false
+    @State private var selectedAppForDetail: IPARepoApp?
+
+    var body: some View {
+        List {
+            if !sourceStore.downloads.isEmpty {
+                Section("Tiến trình tải xuống (\(sourceStore.downloads.count))") {
+                    ForEach(sourceStore.downloads) { job in
+                        DownloadJobRow(
+                            job: job,
+                            onPause: { sourceStore.pauseDownload(jobID: job.id) },
+                            onResume: { sourceStore.resumeDownload(jobID: job.id) },
+                            onCancel: { sourceStore.cancelDownload(jobID: job.id) },
+                            onOpenInWorkspace: {
+                                if let url = job.savedLocalURL {
+                                    workspaceStore.importIPA(from: url)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            if sourceStore.sources.isEmpty {
+                Section {
+                    ContentUnavailableView {
+                        Label("Chưa có Kho Nguồn IPA", systemImage: "globe")
+                    } description: {
+                        Text("Thêm URL nguồn JSON chuẩn AltStore / SideStore / ESign / Scarlet hoặc dán trực tiếp link .ipa để tải về máy.")
+                    } actions: {
+                        HStack(spacing: 10) {
+                            Button {
+                                Haptics.light()
+                                showAddSourceSheet = true
+                            } label: {
+                                Label("Thêm nguồn JSON", systemImage: "plus")
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .buttonBorderShape(.capsule)
+
+                            Button {
+                                Haptics.light()
+                                showDirectURLSheet = true
+                            } label: {
+                                Label("Link .IPA trực tiếp", systemImage: "link")
+                            }
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.capsule)
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                if sourceStore.sources.count > 1 {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                repoFilterPill(title: "Tất cả (\(sourceStore.apps.count))", isSelected: sourceStore.selectedSourceID == nil) {
+                                    sourceStore.selectedSourceID = nil
+                                    Haptics.selection()
+                                }
+                                ForEach(sourceStore.sources.filter(\.isEnabled)) { src in
+                                    repoFilterPill(title: "\(src.name) (\(src.appCount))", isSelected: sourceStore.selectedSourceID == src.id) {
+                                        sourceStore.selectedSourceID = src.id
+                                        Haptics.selection()
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .frame(height: 34)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+
+                if sourceStore.isRefreshing {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(sourceStore.refreshProgressText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("Ứng dụng (\(sourceStore.filteredApps.count))") {
+                    if sourceStore.filteredApps.isEmpty {
+                        Text("Không tìm thấy ứng dụng khớp từ khóa.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(sourceStore.filteredApps) { app in
+                            Button {
+                                Haptics.light()
+                                selectedAppForDetail = app
+                            } label: {
+                                IPARepoAppRow(app: app) {
+                                    sourceStore.startDownload(
+                                        title: app.name,
+                                        version: app.version,
+                                        urlString: app.downloadURL,
+                                        expectedSHA256: app.versions.first?.sha256,
+                                        autoOpenInWorkspace: true
+                                    )
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Kho Nguồn IPA")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: Bindable(sourceStore).searchQuery, prompt: "Tìm tên app, Bundle ID...")
+        .refreshable {
+            sourceStore.refreshAllSources()
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        Haptics.light()
+                        showAddSourceSheet = true
+                    } label: {
+                        Label("Thêm nguồn Repo (JSON / ESign)", systemImage: "plus.circle")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        showDirectURLSheet = true
+                    } label: {
+                        Label("Tải từ link .IPA trực tiếp", systemImage: "arrow.down.circle")
+                    }
+
+                    if !sourceStore.sources.isEmpty {
+                        Divider()
+                        Button {
+                            Haptics.light()
+                            showManageSourcesSheet = true
+                        } label: {
+                            Label("Quản lý nguồn (\(sourceStore.sources.count))", systemImage: "list.bullet")
+                        }
+
+                        Button {
+                            sourceStore.refreshAllSources()
+                        } label: {
+                            Label("Làm mới tất cả nguồn", systemImage: "arrow.clockwise")
+                        }
+                    }
+
+                    if !sourceStore.downloads.isEmpty {
+                        Divider()
+                        Button("Dọn danh sách đã tải") {
+                            sourceStore.clearFinishedDownloads()
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus.circle")
+                }
+            }
+        }
+        .sheet(isPresented: $showAddSourceSheet) {
+            AddIPASourceSheet(sourceStore: sourceStore)
+        }
+        .sheet(isPresented: $showDirectURLSheet) {
+            DirectIPADownloadSheet(sourceStore: sourceStore)
+        }
+        .sheet(isPresented: $showManageSourcesSheet) {
+            ManageIPASourcesSheet(sourceStore: sourceStore)
+        }
+        .sheet(item: $selectedAppForDetail) { app in
+            IPARepoAppDetailSheet(app: app, sourceStore: sourceStore)
+        }
+    }
+
+    private func repoFilterPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    isSelected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct IPARepoAppRow: View {
+    let app: IPARepoApp
+    let onDownload: () -> Void
+
+    private let iconShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let iconStr = app.iconURL, let url = URL(string: iconStr) {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        ZStack {
+                            Color(uiColor: .tertiarySystemFill)
+                            Image(systemName: "app.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(iconShape)
+            } else {
+                ZStack {
+                    Color(uiColor: .tertiarySystemFill)
+                    Image(systemName: "app.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(iconShape)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("v\(app.version) • \(app.formattedSize) • \(app.sourceName)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if !app.subtitle.isEmpty {
+                    Text(app.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: onDownload) {
+                Text("Tải")
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.capsule)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct DownloadJobRow: View {
+    let job: IPADownloadJob
+    let onPause: () -> Void
+    let onResume: () -> Void
+    let onCancel: () -> Void
+    let onOpenInWorkspace: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(job.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(job.status.rawValue)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(statusColor)
+                        if !job.formattedProgress.isEmpty && job.downloadedBytes > 0 {
+                            Text("• \(job.formattedProgress)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if !job.formattedSpeed.isEmpty {
+                            Text("• \(job.formattedSpeed)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if !job.formattedETA.isEmpty {
+                            Text("(\(job.formattedETA))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                Spacer(minLength: 6)
+
+                switch job.status {
+                case .downloading:
+                    Button(action: onPause) {
+                        Image(systemName: "pause.fill")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                case .paused, .failed:
+                    Button(action: onResume) {
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                case .completed:
+                    Button("Mở", action: onOpenInWorkspace)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.glass)
+                        .controlSize(.mini)
+                default:
+                    ProgressView().controlSize(.mini)
+                }
+
+                Button(role: .destructive, action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+
+            if job.status == .downloading || job.status == .paused || job.status == .verifying {
+                ProgressView(value: job.progress)
+                    .progressViewStyle(.linear)
+            }
+
+            if let err = job.errorMessage {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(Color.red)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var statusColor: Color {
+        switch job.status {
+        case .completed: return Color.green
+        case .failed: return Color.red
+        case .paused: return Color.orange
+        default: return Color.blue
+        }
+    }
+}
+
+private struct IPARepoAppDetailSheet: View {
+    let app: IPARepoApp
+    let sourceStore: IPASourceStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 14) {
+                            if let iconStr = app.iconURL, let url = URL(string: iconStr) {
+                                AsyncImage(url: url) { phase in
+                                    if case .success(let image) = phase {
+                                        image.resizable().scaledToFill()
+                                    } else {
+                                        Color(uiColor: .tertiarySystemFill)
+                                    }
+                                }
+                                .frame(width: 60, height: 60)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(app.name).font(.headline)
+                                Text(app.bundleIdentifier)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Text("\(app.developerName) • \(app.sourceName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+
+                        Button {
+                            sourceStore.startDownload(
+                                title: app.name,
+                                version: app.version,
+                                urlString: app.downloadURL,
+                                expectedSHA256: app.versions.first?.sha256,
+                                autoOpenInWorkspace: true
+                            )
+                            dismiss()
+                        } label: {
+                            Label("Tải v\(app.version) & Mở vào Workspace", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(Color.blue)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !app.localizedDescription.isEmpty {
+                    Section("Mô tả") {
+                        Text(app.localizedDescription)
+                            .font(.subheadline)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                Section("Phiên bản khả dụng (\(app.allVersions.count))") {
+                    ForEach(app.allVersions) { ver in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("v\(ver.version)")
+                                    .font(.subheadline.weight(.semibold).monospaced())
+                                Text("\(ver.formattedSize)\(ver.date.map { " • \($0)" } ?? "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let desc = ver.localizedDescription, !desc.isEmpty {
+                                    Text(desc)
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Button("Tải") {
+                                sourceStore.startDownload(
+                                    title: app.name,
+                                    version: ver.version,
+                                    urlString: ver.downloadURL,
+                                    expectedSHA256: ver.sha256,
+                                    autoOpenInWorkspace: true
+                                )
+                                dismiss()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(app.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct AddIPASourceSheet: View {
+    let sourceStore: IPASourceStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var inputText = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(
+                        "https://example.com/apps.json (hỗ trợ dán nhiều link hoặc source[...] của ESign)",
+                        text: $inputText,
+                        axis: .vertical
+                    )
+                    .font(.caption.monospaced())
+                    .lineLimit(3...8)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            inputText = clip
+                            Haptics.light()
+                        }
+                    } label: {
+                        Label("Dán từ Clipboard", systemImage: "doc.on.clipboard")
+                    }
+                } header: {
+                    Text("Đường dẫn nguồn IPA")
+                } footer: {
+                    Text("Hỗ trợ định dạng JSON chuẩn AltStore, SideStore, Feather, Scarlet và chuỗi mã hóa source[...] của ESign.")
+                }
+            }
+            .navigationTitle("Thêm nguồn Repo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Thêm") {
+                        sourceStore.addSources(from: inputText)
+                        dismiss()
+                    }
+                    .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct DirectIPADownloadSheet: View {
+    let sourceStore: IPASourceStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText = ""
+    @State private var customTitle = ""
+    @State private var autoOpen = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://.../app.ipa", text: $urlText)
+                        .font(.caption.monospaced())
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    TextField("Tên gợi nhớ (tùy chọn)", text: $customTitle)
+                        .font(.subheadline)
+
+                    Toggle("Tự mở vào Workspace sau khi tải", isOn: $autoOpen)
+
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            urlText = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Haptics.light()
+                        }
+                    } label: {
+                        Label("Dán link từ Clipboard", systemImage: "doc.on.clipboard")
+                    }
+                } header: {
+                    Text("Tải file .IPA từ đường dẫn trực tiếp")
+                } footer: {
+                    Text("Hỗ trợ tạm dừng/tiếp tục, kiểm tra định dạng ZIP hợp lệ và tự nạp vào Workspace.")
+                }
+            }
+            .navigationTitle("Tải IPA trực tiếp")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Tải về") {
+                        sourceStore.startDownload(
+                            title: customTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+                            version: "",
+                            urlString: urlText,
+                            autoOpenInWorkspace: autoOpen
+                        )
+                        dismiss()
+                    }
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct ManageIPASourcesSheet: View {
+    let sourceStore: IPASourceStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(sourceStore.sources) { src in
+                    HStack(spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { src.isEnabled },
+                            set: { _ in sourceStore.toggleSourceEnabled(src.id) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(src.name)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(src.url)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                if let err = src.lastError {
+                                    Text("Lỗi: \(err)")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.red)
+                                } else {
+                                    Text("\(src.appCount) ứng dụng")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            sourceStore.removeSource(src)
+                        } label: {
+                            Label("Xóa", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Nguồn IPA (\(sourceStore.sources.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE B: PURE-SWIFT .DEB EXTRACTOR (AR/TAR/GZ/XZ),
+// MACH-O DYLIB PATH REWRITER / REMOVER & TWEAK VAULT
+// ============================================================================
+
+// MARK: - Pure-Swift Compression Stream Helper (Gzip / Raw Deflate / LZMA-XZ)
+enum StreamDecompressor {
+    static func decompress(
+        _ data: Data,
+        algorithm: compression_algorithm,
+        maxOutputBytes: Int = 96 * 1024 * 1024
+    ) -> Data? {
+        guard !data.isEmpty else { return Data() }
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+
+        let initStatus = compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, algorithm)
+        guard initStatus != COMPRESSION_STATUS_ERROR else { return nil }
+        defer { compression_stream_destroy(streamPtr) }
+
+        let chunkSize = 65_536
+        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuffer.deallocate() }
+
+        let finalizeFlag: Int32 = 1 // COMPRESSION_STREAM_FINALIZE
+        var output = Data()
+
+        let success: Bool = data.withUnsafeBytes { rawSrc in
+            guard let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress else { return false }
+            streamPtr.pointee.src_ptr = srcBase
+            streamPtr.pointee.src_size = data.count
+
+            while true {
+                streamPtr.pointee.dst_ptr = dstBuffer
+                streamPtr.pointee.dst_size = chunkSize
+                let status = compression_stream_process(streamPtr, finalizeFlag)
+                let produced = chunkSize - streamPtr.pointee.dst_size
+                if produced > 0 {
+                    output.append(dstBuffer, count: produced)
+                }
+                if output.count > maxOutputBytes { return false }
+                if status == COMPRESSION_STATUS_END { return true }
+                if status == COMPRESSION_STATUS_ERROR { return false }
+                if produced == 0 && streamPtr.pointee.src_size == 0 { return true }
+            }
+        }
+        return success ? output : nil
+    }
+
+    /// Giải nén dữ liệu GZIP (RFC 1952: bỏ header 10+ byte và trailer 8 byte rồi giải raw DEFLATE)
+    static func decompressGzip(_ data: Data, maxOutputBytes: Int = 96 * 1024 * 1024) -> Data? {
+        guard data.count > 18 else { return nil }
+        let base = data.startIndex
+        guard data[base] == 0x1F, data[base + 1] == 0x8B, data[base + 2] == 0x08 else { return nil }
+        let flags = data[base + 3]
+        var offset = 10
+
+        // FEXTRA
+        if (flags & 0x04) != 0 {
+            guard offset + 2 <= data.count else { return nil }
+            let xlen = Int(data[base + offset]) | (Int(data[base + offset + 1]) << 8)
+            offset += 2 + xlen
+        }
+        // FNAME
+        if (flags & 0x08) != 0 {
+            while offset < data.count && data[base + offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        // FCOMMENT
+        if (flags & 0x10) != 0 {
+            while offset < data.count && data[base + offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        // FHCRC
+        if (flags & 0x02) != 0 {
+            offset += 2
+        }
+
+        guard offset < data.count - 8 else { return nil }
+        let deflateSlice = data[(base + offset)..<(base + data.count - 8)]
+        return decompress(Data(deflateSlice), algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes)
+    }
+
+    static func decompressXZOrLZMA(_ data: Data, maxOutputBytes: Int = 96 * 1024 * 1024) -> Data? {
+        decompress(data, algorithm: COMPRESSION_LZMA, maxOutputBytes: maxOutputBytes)
+    }
+}
+
+// MARK: - Pure-Swift Debian (.deb / ar + tar) Extractor
+struct DebControlMetadata: Codable, Hashable, Sendable {
+    let packageID: String
+    let name: String
+    let version: String
+    let author: String
+    let descriptionText: String
+    let depends: String
+    let architecture: String
+
+    var requiresSubstrate: Bool {
+        let lower = depends.lowercased()
+        return lower.contains("mobilesubstrate")
+            || lower.contains("substitute")
+            || lower.contains("ellekit")
+            || lower.contains("preferenceloader")
+    }
+}
+
+struct DebExtractedPayload: Sendable {
+    let metadata: DebControlMetadata
+    let extractedRootURL: URL
+    let dylibURLs: [URL]
+    let frameworkURLs: [URL]
+    let bundleURLs: [URL]
+    let plistURLs: [URL]
+    let totalExtractedFiles: Int
+}
+
+enum DebianPackageError: LocalizedError, Sendable {
+    case invalidArHeader
+    case missingDataArchive
+    case unsupportedCompression(String)
+    case corruptedTar(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidArHeader:
+            return "Tệp không phải gói Debian (.deb) hợp lệ (thiếu chữ ký !<arch>)."
+        case .missingDataArchive:
+            return "Không tìm thấy gói dữ liệu data.tar.* bên trong file .deb."
+        case .unsupportedCompression(let name):
+            return "Chưa hỗ trợ thuật toán nén của \(name) (hỗ trợ .gz, .xz, .lzma và .tar thuần)."
+        case .corruptedTar(let reason):
+            return "Cấu trúc TAR bên trong .deb bị lỗi: \(reason)"
+        }
+    }
+}
+
+enum DebianPackageExtractor {
+    private struct ArMember {
+        let name: String
+        let data: Data
+    }
+
+    private struct TarEntry {
+        let path: String
+        let typeFlag: UInt8
+        let mode: Int
+        let data: Data
+    }
+
+    static func extractDeb(debURL: URL, to destinationDir: URL) throws -> DebExtractedPayload {
+        let needsScope = debURL.startAccessingSecurityScopedResource()
+        defer { if needsScope { debURL.stopAccessingSecurityScopedResource() } }
+
+        let rawDeb = try Data(contentsOf: debURL)
+        let members = try parseArArchive(rawDeb)
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationDir.path) {
+            try fm.removeItem(at: destinationDir)
+        }
+        try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+
+        var metadata = DebControlMetadata(
+            packageID: debURL.deletingPathExtension().lastPathComponent,
+            name: debURL.deletingPathExtension().lastPathComponent,
+            version: "1.0",
+            author: "Unknown",
+            descriptionText: "",
+            depends: "",
+            architecture: "iphoneos-arm64"
+        )
+
+        if let controlMember = members.first(where: { $0.name.hasPrefix("control.tar") }),
+           let controlTar = try? unpackTarData(from: controlMember),
+           let controlEntries = try? parseTar(controlTar),
+           let controlFile = controlEntries.first(where: { $0.path.hasSuffix("/control") || $0.path == "control" || $0.path == "./control" }),
+           let controlStr = String(data: controlFile.data, encoding: .utf8) {
+            metadata = parseControlText(controlStr, fallbackName: debURL.deletingPathExtension().lastPathComponent)
+        }
+
+        guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) else {
+            throw DebianPackageError.missingDataArchive
+        }
+
+        let dataTar = try unpackTarData(from: dataMember)
+        let tarEntries = try parseTar(dataTar)
+
+        var extractedCount = 0
+        for entry in tarEntries {
+            let cleanPath = sanitizeTarPath(entry.path)
+            guard !cleanPath.isEmpty else { continue }
+            let outURL = destinationDir.appendingPathComponent(cleanPath)
+            guard outURL.standardizedFileURL.path.hasPrefix(destinationDir.standardizedFileURL.path) else { continue }
+
+            // Directory ('5')
+            if entry.typeFlag == 0x35 || entry.path.hasSuffix("/") {
+                try fm.createDirectory(at: outURL, withIntermediateDirectories: true)
+                continue
+            }
+            // Regular file ('0' or 0)
+            if entry.typeFlag == 0x30 || entry.typeFlag == 0x00 {
+                try fm.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try entry.data.write(to: outURL, options: .atomic)
+                if (entry.mode & 0o111) != 0 {
+                    try? fm.setAttributes([.posixPermissions: entry.mode & 0o777], ofItemAtPath: outURL.path)
+                }
+                extractedCount += 1
+            }
+        }
+
+        // Quét tìm dylib, framework, bundle, plist
+        var dylibs: [URL] = []
+        var frameworks: [URL] = []
+        var bundles: [URL] = []
+        var plists: [URL] = []
+
+        if let enumerator = fm.enumerator(at: destinationDir, includingPropertiesForKeys: [.isDirectoryKey]) {
+            while let obj = enumerator.nextObject() as? URL {
+                let ext = obj.pathExtension.lowercased()
+                let isDir = (try? obj.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if ext == "framework" && isDir {
+                    frameworks.append(obj)
+                    enumerator.skipDescendants()
+                } else if ext == "bundle" && isDir {
+                    bundles.append(obj)
+                    enumerator.skipDescendants()
+                } else if ext == "dylib" && !isDir {
+                    dylibs.append(obj)
+                } else if ext == "plist" && !isDir {
+                    plists.append(obj)
+                }
+            }
+        }
+
+        return DebExtractedPayload(
+            metadata: metadata,
+            extractedRootURL: destinationDir,
+            dylibURLs: dylibs.sorted { $0.lastPathComponent < $1.lastPathComponent },
+            frameworkURLs: frameworks.sorted { $0.lastPathComponent < $1.lastPathComponent },
+            bundleURLs: bundles.sorted { $0.lastPathComponent < $1.lastPathComponent },
+            plistURLs: plists.sorted { $0.lastPathComponent < $1.lastPathComponent },
+            totalExtractedFiles: extractedCount
+        )
+    }
+
+    private static func parseArArchive(_ data: Data) throws -> [ArMember] {
+        let magic = Data("!<arch>\n".utf8)
+        guard data.count >= 8, data.prefix(8) == magic else {
+            throw DebianPackageError.invalidArHeader
+        }
+
+        var members: [ArMember] = []
+        var offset = 8
+        let base = data.startIndex
+
+        while offset + 60 <= data.count {
+            let nameRaw = String(data: data[(base + offset)..<(base + offset + 16)], encoding: .ascii) ?? ""
+            let sizeRaw = String(data: data[(base + offset + 48)..<(base + offset + 58)], encoding: .ascii)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
+            guard let memberSize = Int(sizeRaw), memberSize >= 0 else { break }
+
+            var memberName = nameRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if memberName.hasSuffix("/") { memberName.removeLast() }
+
+            var payloadStart = offset + 60
+            var payloadLength = memberSize
+
+            // BSD extended filename (#1/<len>)
+            if memberName.hasPrefix("#1/"), let extLen = Int(memberName.dropFirst(3)),
+               payloadStart + extLen <= data.count, extLen <= payloadLength {
+                let extBytes = data[(base + payloadStart)..<(base + payloadStart + extLen)]
+                let trimmedBytes = extBytes.prefix(while: { $0 != 0 })
+                if let decoded = String(data: trimmedBytes, encoding: .utf8), !decoded.isEmpty {
+                    memberName = decoded
+                }
+                payloadStart += extLen
+                payloadLength -= extLen
+            }
+
+            guard payloadStart + payloadLength <= data.count else { break }
+            let memberData = Data(data[(base + payloadStart)..<(base + payloadStart + payloadLength)])
+            members.append(ArMember(name: memberName, data: memberData))
+
+            offset = offset + 60 + memberSize
+            if offset % 2 != 0 { offset += 1 }
+        }
+        return members
+    }
+
+    private static func unpackTarData(from member: ArMember) throws -> Data {
+        let lower = member.name.lowercased()
+        if lower.hasSuffix(".tar") {
+            return member.data
+        }
+        if lower.hasSuffix(".gz") || lower.hasSuffix(".tgz") {
+            guard let out = StreamDecompressor.decompressGzip(member.data) else {
+                throw DebianPackageError.corruptedTar("Giải nén GZIP thất bại cho \(member.name)")
+            }
+            return out
+        }
+        if lower.hasSuffix(".xz") || lower.hasSuffix(".lzma") {
+            guard let out = StreamDecompressor.decompressXZOrLZMA(member.data) else {
+                throw DebianPackageError.corruptedTar("Giải nén LZMA/XZ thất bại cho \(member.name)")
+            }
+            return out
+        }
+        if lower.hasSuffix(".zst") || lower.hasSuffix(".bz2") {
+            throw DebianPackageError.unsupportedCompression(member.name)
+        }
+        // Auto-detect magic bytes
+        if member.data.count >= 2 && member.data[member.data.startIndex] == 0x1F && member.data[member.data.startIndex + 1] == 0x8B {
+            if let out = StreamDecompressor.decompressGzip(member.data) { return out }
+        }
+        if member.data.count >= 6 && member.data[member.data.startIndex] == 0xFD && member.data[member.data.startIndex + 1] == 0x37 {
+            if let out = StreamDecompressor.decompressXZOrLZMA(member.data) { return out }
+        }
+        throw DebianPackageError.unsupportedCompression(member.name)
+    }
+
+    private static func parseTar(_ tarData: Data) throws -> [TarEntry] {
+        var entries: [TarEntry] = []
+        var offset = 0
+        let base = tarData.startIndex
+        var pendingLongName: String?
+        var pendingPaxPath: String?
+
+        while offset + 512 <= tarData.count {
+            let header = tarData[(base + offset)..<(base + offset + 512)]
+            if header.allSatisfy({ $0 == 0 }) { break }
+
+            let nameField = readNullTerminatedUTF8(header, start: 0, length: 100)
+            let modeStr = readNullTerminatedUTF8(header, start: 100, length: 8).trimmingCharacters(in: .whitespacesAndNewlines)
+            let sizeStr = readNullTerminatedUTF8(header, start: 124, length: 12).trimmingCharacters(in: .whitespacesAndNewlines)
+            let typeFlag = header[header.startIndex + 156]
+            let prefixField = readNullTerminatedUTF8(header, start: 345, length: 155)
+
+            let fileMode = Int(modeStr, radix: 8) ?? 0o644
+            let fileSize = parseTarSize(header: header, sizeStr: sizeStr)
+
+            let dataStart = offset + 512
+            guard dataStart + fileSize <= tarData.count else { break }
+            let payload = Data(tarData[(base + dataStart)..<(base + dataStart + fileSize)])
+
+            let paddedSize = ((fileSize + 511) / 512) * 512
+            offset = dataStart + paddedSize
+
+            // GNU LongName ('L')
+            if typeFlag == 0x4C {
+                pendingLongName = String(data: payload.prefix(while: { $0 != 0 }), encoding: .utf8)
+                continue
+            }
+            // PAX Extended Header ('x' or 'g')
+            if typeFlag == 0x78 || typeFlag == 0x67 {
+                if let paxStr = String(data: payload, encoding: .utf8) {
+                    for line in paxStr.components(separatedBy: "\n") {
+                        if let eqRange = line.range(of: " path=") {
+                            pendingPaxPath = String(line[eqRange.upperBound...])
+                        }
+                    }
+                }
+                continue
+            }
+
+            let resolvedPath: String
+            if let pax = pendingPaxPath {
+                resolvedPath = pax
+                pendingPaxPath = nil
+            } else if let gnu = pendingLongName {
+                resolvedPath = gnu
+                pendingLongName = nil
+            } else if !prefixField.isEmpty {
+                resolvedPath = "\(prefixField)/\(nameField)"
+            } else {
+                resolvedPath = nameField
+            }
+
+            entries.append(TarEntry(path: resolvedPath, typeFlag: typeFlag, mode: fileMode, data: payload))
+        }
+        return entries
+    }
+
+    private static func readNullTerminatedUTF8(_ slice: Data, start: Int, length: Int) -> String {
+        let s = slice.startIndex + start
+        let e = min(s + length, slice.endIndex)
+        guard s < e else { return "" }
+        let bytes = slice[s..<e].prefix(while: { $0 != 0 })
+        return String(data: bytes, encoding: .utf8) ?? ""
+    }
+
+    private static func parseTarSize(header: Data, sizeStr: String) -> Int {
+        let firstByte = header[header.startIndex + 124]
+        if (firstByte & 0x80) != 0 {
+            var val: UInt64 = 0
+            for i in 1..<12 {
+                val = (val << 8) | UInt64(header[header.startIndex + 124 + i])
+            }
+            return Int(min(val, UInt64(Int.max)))
+        }
+        return Int(sizeStr, radix: 8) ?? 0
+    }
+
+    private static func sanitizeTarPath(_ raw: String) -> String {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix("./") { clean.removeFirst(2) }
+        while clean.hasPrefix("/") { clean.removeFirst() }
+        if clean.contains("..") { return "" }
+        return clean
+    }
+
+    private static func parseControlText(_ text: String, fallbackName: String) -> DebControlMetadata {
+        var fields: [String: String] = [:]
+        var lastKey: String?
+        for line in text.components(separatedBy: .newlines) {
+            if line.hasPrefix(" ") || line.hasPrefix("\t"), let key = lastKey {
+                fields[key] = (fields[key] ?? "") + "\n" + line.trimmingCharacters(in: .whitespaces)
+            } else if let colon = line.firstIndex(of: ":") {
+                let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                fields[key] = val
+                lastKey = key
+            }
+        }
+        return DebControlMetadata(
+            packageID: fields["package"] ?? fallbackName,
+            name: fields["name"] ?? fields["package"] ?? fallbackName,
+            version: fields["version"] ?? "1.0",
+            author: fields["author"] ?? fields["maintainer"] ?? "Unknown",
+            descriptionText: fields["description"] ?? "",
+            depends: fields["depends"] ?? "",
+            architecture: fields["architecture"] ?? "iphoneos-arm64"
+        )
+    }
+}
+
+// MARK: - Mach-O Advanced Dylib Manager (Rewrite LC_LOAD_DYLIB & Remove/Disable Dylib Load Command)
+enum MachODylibManager {
+    private static func appendU32LE(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 24) & 0xFF))
+    }
+
+    private static func sliceOffsets(in handle: FileHandle) throws -> [UInt64] {
+        try handle.seek(toOffset: 0)
+        guard let probe = try handle.read(upToCount: 4096), probe.count >= 32 else {
+            throw ZIPArchiveError.ioFailed("Không đọc được header Mach-O")
+        }
+        let magicLE = MachOInspector.readU32LE(probe, 0)
+        let magicBE = MachOInspector.readU32BE(probe, 0)
+        var offsets: [UInt64] = []
+        if magicBE == 0xCAFEBABE {
+            let nfat = Int(MachOInspector.readU32BE(probe, 4))
+            for i in 0..<min(nfat, 8) {
+                let off = 8 + i * 20
+                guard off + 20 <= probe.count else { break }
+                offsets.append(UInt64(MachOInspector.readU32BE(probe, off + 8)))
+            }
+        } else if magicLE == 0xFEEDFACF {
+            offsets.append(0)
+        } else {
+            throw ZIPArchiveError.ioFailed("Tệp không phải Mach-O 64-bit hợp lệ")
+        }
+        return offsets
+    }
+
+    /// Đổi đường dẫn của một lệnh LC_LOAD_DYLIB (ví dụ chuyển /Library/Frameworks/CydiaSubstrate... sang @rpath/CydiaSubstrate.framework/CydiaSubstrate)
+    static func rewriteDylibPath(in binaryURL: URL, oldPath: String, newPath: String) throws -> Int {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return 0 }
+        let handle = try FileHandle(forUpdating: binaryURL)
+        defer { try? handle.close() }
+
+        let offsets = try sliceOffsets(in: handle)
+        var rewrittenCount = 0
+
+        for sliceOffset in offsets {
+            try handle.seek(toOffset: sliceOffset)
+            guard let header = try handle.read(upToCount: 32), header.count == 32,
+                  MachOInspector.readU32LE(header, 0) == 0xFEEDFACF else { continue }
+
+            let ncmds = Int(MachOInspector.readU32LE(header, 16))
+            let sizeofcmds = Int(MachOInspector.readU32LE(header, 20))
+            guard let cmdData = try handle.read(upToCount: sizeofcmds), cmdData.count == sizeofcmds else { continue }
+
+            var pos = 0
+            var newCmdBuffer = Data()
+            var changedInSlice = false
+            var minSectionOffset = UInt32.max
+
+            for _ in 0..<ncmds {
+                guard pos + 8 <= cmdData.count else { break }
+                let cmd = MachOInspector.readU32LE(cmdData, pos)
+                let cmdsize = Int(MachOInspector.readU32LE(cmdData, pos + 4))
+                guard cmdsize >= 8, pos + cmdsize <= cmdData.count else { break }
+
+                if cmd == 0x19 && cmdsize >= 72 {
+                    let nsects = Int(MachOInspector.readU32LE(cmdData, pos + 64))
+                    for s in 0..<nsects {
+                        let sectPos = pos + 72 + s * 80
+                        guard sectPos + 52 <= pos + cmdsize else { break }
+                        let fileOff = MachOInspector.readU32LE(cmdData, sectPos + 48)
+                        if fileOff > 0 && fileOff < minSectionOffset { minSectionOffset = fileOff }
+                    }
+                }
+
+                let isDylibCmd = (cmd == 0x0C || cmd == 0x80000018 || cmd == 0x8000001F || cmd == 0x20 || cmd == 0x0D)
+                if isDylibCmd, pos + 24 <= cmdData.count {
+                    let strOff = Int(MachOInspector.readU32LE(cmdData, pos + 8))
+                    if strOff < cmdsize {
+                        let s = cmdData.startIndex + pos + strOff
+                        let e = cmdData.startIndex + pos + cmdsize
+                        let stop = cmdData[s..<e].firstIndex(of: 0) ?? e
+                        let currentPath = String(data: cmdData[s..<stop], encoding: .utf8) ?? ""
+
+                        if currentPath == oldPath {
+                            let newBytes = Data(newPath.utf8)
+                            let rawSize = 24 + newBytes.count + 1
+                            let alignedSize = ((rawSize + 7) / 8) * 8
+
+                            var rebuilt = Data(capacity: alignedSize)
+                            appendU32LE(&rebuilt, cmd)
+                            appendU32LE(&rebuilt, UInt32(alignedSize))
+                            appendU32LE(&rebuilt, 24)
+                            rebuilt.append(cmdData[(cmdData.startIndex + pos + 12)..<(cmdData.startIndex + pos + 24)])
+                            rebuilt.append(newBytes)
+                            while rebuilt.count < alignedSize { rebuilt.append(0) }
+                            newCmdBuffer.append(rebuilt)
+                            changedInSlice = true
+                            rewrittenCount += 1
+                            pos += cmdsize
+                            continue
+                        }
+                    }
+                }
+
+                newCmdBuffer.append(cmdData[(cmdData.startIndex + pos)..<(cmdData.startIndex + pos + cmdsize)])
+                pos += cmdsize
+            }
+
+            if changedInSlice {
+                let endOfNewCmds = 32 + newCmdBuffer.count
+                guard minSectionOffset == UInt32.max || endOfNewCmds <= Int(minSectionOffset) else {
+                    throw ZIPArchiveError.ioFailed("Đường dẫn mới quá dài, vượt giới hạn khoảng trống header Mach-O.")
+                }
+                if newCmdBuffer.count < sizeofcmds {
+                    newCmdBuffer.append(Data(count: sizeofcmds - newCmdBuffer.count))
+                }
+                try handle.seek(toOffset: sliceOffset + 32)
+                try handle.write(contentsOf: newCmdBuffer)
+
+                var sizeBytes = Data(capacity: 4)
+                appendU32LE(&sizeBytes, UInt32(newCmdBuffer.count))
+                try handle.seek(toOffset: sliceOffset + 20)
+                try handle.write(contentsOf: sizeBytes)
+            }
+        }
+        return rewrittenCount
+    }
+
+    /// Gỡ hoàn toàn một lệnh LC_LOAD_DYLIB khỏi Mach-O header và cập nhật lại ncmds/sizeofcmds an toàn
+    static func removeDylibLoadCommand(in binaryURL: URL, targetPath: String) throws -> Int {
+        guard !targetPath.isEmpty else { return 0 }
+        let handle = try FileHandle(forUpdating: binaryURL)
+        defer { try? handle.close() }
+
+        let offsets = try sliceOffsets(in: handle)
+        var removedCount = 0
+
+        for sliceOffset in offsets {
+            try handle.seek(toOffset: sliceOffset)
+            guard let header = try handle.read(upToCount: 32), header.count == 32,
+                  MachOInspector.readU32LE(header, 0) == 0xFEEDFACF else { continue }
+
+            let ncmds = Int(MachOInspector.readU32LE(header, 16))
+            let sizeofcmds = Int(MachOInspector.readU32LE(header, 20))
+            guard let cmdData = try handle.read(upToCount: sizeofcmds), cmdData.count == sizeofcmds else { continue }
+
+            var pos = 0
+            var keptBuffer = Data()
+            var keptCmds = 0
+            var removedInSlice = 0
+
+            for _ in 0..<ncmds {
+                guard pos + 8 <= cmdData.count else { break }
+                let cmd = MachOInspector.readU32LE(cmdData, pos)
+                let cmdsize = Int(MachOInspector.readU32LE(cmdData, pos + 4))
+                guard cmdsize >= 8, pos + cmdsize <= cmdData.count else { break }
+
+                let isDylibCmd = (cmd == 0x0C || cmd == 0x80000018 || cmd == 0x8000001F || cmd == 0x20)
+                if isDylibCmd, pos + 12 <= cmdData.count {
+                    let strOff = Int(MachOInspector.readU32LE(cmdData, pos + 8))
+                    if strOff < cmdsize {
+                        let s = cmdData.startIndex + pos + strOff
+                        let e = cmdData.startIndex + pos + cmdsize
+                        let stop = cmdData[s..<e].firstIndex(of: 0) ?? e
+                        let currentPath = String(data: cmdData[s..<stop], encoding: .utf8) ?? ""
+                        if currentPath == targetPath {
+                            removedInSlice += 1
+                            removedCount += 1
+                            pos += cmdsize
+                            continue
+                        }
+                    }
+                }
+
+                keptBuffer.append(cmdData[(cmdData.startIndex + pos)..<(cmdData.startIndex + pos + cmdsize)])
+                keptCmds += 1
+                pos += cmdsize
+            }
+
+            if removedInSlice > 0 {
+                let newSizeOfCmds = keptBuffer.count
+                let zeroPadCount = max(0, sizeofcmds - newSizeOfCmds)
+                var writePayload = keptBuffer
+                if zeroPadCount > 0 {
+                    writePayload.append(Data(count: zeroPadCount))
+                }
+                try handle.seek(toOffset: sliceOffset + 32)
+                try handle.write(contentsOf: writePayload)
+
+                var headerCounts = Data(capacity: 8)
+                appendU32LE(&headerCounts, UInt32(keptCmds))
+                appendU32LE(&headerCounts, UInt32(newSizeOfCmds))
+                try handle.seek(toOffset: sliceOffset + 16)
+                try handle.write(contentsOf: headerCounts)
+            }
+        }
+        return removedCount
+    }
+
+    /// Tự động sửa các đường dẫn CydiaSubstrate/libsubstrate phổ biến trong dylib vừa trích từ .deb sang @rpath
+    static func autoFixSubstratePaths(in dylibURL: URL) -> Int {
+        let candidates: [(old: String, new: String)] = [
+            ("/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", "@rpath/CydiaSubstrate.framework/CydiaSubstrate"),
+            ("/usr/lib/libsubstrate.dylib", "@rpath/CydiaSubstrate.framework/CydiaSubstrate"),
+            ("/var/jb/usr/lib/libsubstrate.dylib", "@rpath/CydiaSubstrate.framework/CydiaSubstrate"),
+            ("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", "@rpath/CydiaSubstrate.framework/CydiaSubstrate"),
+            ("/usr/lib/libellekit.dylib", "@rpath/CydiaSubstrate.framework/CydiaSubstrate"),
+            ("/var/jb/usr/lib/libellekit.dylib", "@rpath/CydiaSubstrate.framework/CydiaSubstrate")
+        ]
+        var total = 0
+        for pair in candidates {
+            if let fixed = try? rewriteDylibPath(in: dylibURL, oldPath: pair.old, newPath: pair.new) {
+                total += fixed
+            }
+        }
+        return total
+    }
+}
+
+// MARK: - Tweak Vault Models & Store (.deb / .dylib / .framework Library)
+enum TweakItemKind: String, Codable, Sendable {
+    case deb = "DEB"
+    case dylib = "DYLIB"
+}
+
+struct StoredTweakItem: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    let displayName: String
+    let originalFileName: String
+    let storedFolderName: String
+    let kind: TweakItemKind
+    let version: String
+    let author: String
+    let descriptionText: String
+    let requiresSubstrate: Bool
+    let dylibRelativePaths: [String]
+    let frameworkRelativePaths: [String]
+    let bundleRelativePaths: [String]
+    let totalSizeBytes: Int64
+    let importedAt: Date
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: totalSizeBytes, countStyle: .file)
+    }
+}
+
+@Observable
+@MainActor
+final class TweakVaultStore {
+    var tweaks: [StoredTweakItem] = []
+    var isImporting = false
+    var autoRewriteSubstrate = true
+
+    @ObservationIgnored var onNotifyToast: ((String, Bool) -> Void)?
+
+    nonisolated static var vaultDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("TweakVault_v8", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    nonisolated private static var indexFileURL: URL {
+        vaultDirectory.appendingPathComponent("tweaks_index.json")
+    }
+
+    init() {
+        reloadTweaks()
+    }
+
+    func reloadTweaks() {
+        Task {
+            let loaded = await Task.detached(priority: .utility) { () -> [StoredTweakItem] in
+                guard let data = try? Data(contentsOf: Self.indexFileURL) else { return [] }
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let list = (try? decoder.decode([StoredTweakItem].self, from: data)) ?? []
+                let fm = FileManager.default
+                return list.filter { fm.fileExists(atPath: Self.vaultDirectory.appendingPathComponent($0.storedFolderName).path) }
+            }.value
+            tweaks = loaded.sorted { $0.importedAt > $1.importedAt }
+        }
+    }
+
+    private func persistTweaks() {
+        let copy = tweaks
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(copy) {
+                try? data.write(to: Self.indexFileURL, options: .atomic)
+            }
+        }
+    }
+
+    func importTweakFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isImporting = true
+
+        Task {
+            var added = 0
+            var lastError: String?
+
+            for url in urls {
+                let ext = url.pathExtension.lowercased()
+                guard ext == "deb" || ext == "dylib" else {
+                    lastError = "Chỉ hỗ trợ nhập tệp .deb hoặc .dylib vào Kho Tweak."
+                    continue
+                }
+
+                do {
+                    let item = try await Task.detached(priority: .userInitiated) { () -> StoredTweakItem in
+                        let id = UUID()
+                        let folderName = id.uuidString
+                        let itemDir = Self.vaultDirectory.appendingPathComponent(folderName, isDirectory: true)
+                        let fm = FileManager.default
+                        try fm.createDirectory(at: itemDir, withIntermediateDirectories: true)
+
+                        if ext == "dylib" {
+                            let scope = url.startAccessingSecurityScopedResource()
+                            defer { if scope { url.stopAccessingSecurityScopedResource() } }
+                            let dest = itemDir.appendingPathComponent(url.lastPathComponent)
+                            try fm.copyItem(at: url, to: dest)
+                            let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+                            let info = MachOInspector.inspect(binaryURL: dest)
+                            let needsSub = info?.linkedDylibs.contains(where: {
+                                $0.localizedCaseInsensitiveContains("substrate") || $0.localizedCaseInsensitiveContains("ellekit")
+                            }) ?? false
+                            return StoredTweakItem(
+                                id: id,
+                                displayName: url.deletingPathExtension().lastPathComponent,
+                                originalFileName: url.lastPathComponent,
+                                storedFolderName: folderName,
+                                kind: .dylib,
+                                version: "1.0",
+                                author: "Local Dylib",
+                                descriptionText: "Thư viện động .dylib sẵn sàng inject vào Mach-O.",
+                                requiresSubstrate: needsSub,
+                                dylibRelativePaths: [url.lastPathComponent],
+                                frameworkRelativePaths: [],
+                                bundleRelativePaths: [],
+                                totalSizeBytes: size,
+                                importedAt: Date()
+                            )
+                        } else {
+                            let payload = try DebianPackageExtractor.extractDeb(debURL: url, to: itemDir)
+                            let rootPath = itemDir.standardizedFileURL.path
+
+                            func rel(_ u: URL) -> String {
+                                var p = u.standardizedFileURL.path
+                                if p.hasPrefix(rootPath) { p = String(p.dropFirst(rootPath.count)) }
+                                if p.hasPrefix("/") { p.removeFirst() }
+                                return p
+                            }
+
+                            let folderSize = LocalizationCleaner.folderSize(itemDir)
+                            return StoredTweakItem(
+                                id: id,
+                                displayName: payload.metadata.name,
+                                originalFileName: url.lastPathComponent,
+                                storedFolderName: folderName,
+                                kind: .deb,
+                                version: payload.metadata.version,
+                                author: payload.metadata.author,
+                                descriptionText: payload.metadata.descriptionText,
+                                requiresSubstrate: payload.metadata.requiresSubstrate,
+                                dylibRelativePaths: payload.dylibURLs.map(rel),
+                                frameworkRelativePaths: payload.frameworkURLs.map(rel),
+                                bundleRelativePaths: payload.bundleURLs.map(rel),
+                                totalSizeBytes: folderSize,
+                                importedAt: Date()
+                            )
+                        }
+                    }.value
+
+                    tweaks.insert(item, at: 0)
+                    added += 1
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+
+            isImporting = false
+            if added > 0 {
+                persistTweaks()
+                Haptics.success()
+                onNotifyToast?("Đã thêm \(added) tweak vào Kho Tweak", false)
+            } else if let lastError {
+                Haptics.error()
+                onNotifyToast?(lastError, true)
+            }
+        }
+    }
+
+    func deleteTweak(_ item: StoredTweakItem) {
+        let dir = Self.vaultDirectory.appendingPathComponent(item.storedFolderName)
+        try? FileManager.default.removeItem(at: dir)
+        tweaks.removeAll { $0.id == item.id }
+        persistTweaks()
+        Haptics.light()
+        onNotifyToast?("Đã xóa tweak \(item.displayName)", false)
+    }
+
+    /// Inject toàn bộ .dylib, .framework và .bundle của 1 hoặc nhiều Tweak vào IPA hiện tại
+    func injectTweaks(
+        _ selectedTweaks: [StoredTweakItem],
+        weakLoad: Bool,
+        into workspace: IPAWorkspaceStore
+    ) {
+        guard let sum = workspace.summary, !selectedTweaks.isEmpty else { return }
+        let appBundle = sum.appBundleURL
+        let execName = sum.executableName
+        let execURL = appBundle.appendingPathComponent(execName)
+        let sigURL = appBundle.appendingPathComponent("_CodeSignature")
+        let fwDir = appBundle.appendingPathComponent("Frameworks", isDirectory: true)
+        let backupDir = workspace.undoBackupDir
+        let fixSub = autoRewriteSubstrate
+
+        workspace.isBusy = true
+        workspace.busyTitle = "Đang tiêm \(selectedTweaks.count) Tweak"
+        workspace.busyProgress = 0.2
+        workspace.busyDetail = "Chuẩn bị dữ liệu & bản sao lưu Undo..."
+
+        Task {
+            do {
+                let (step, logs) = try await Task.detached(priority: .userInitiated) { () -> (UndoStep?, [String]) in
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: fwDir, withIntermediateDirectories: true)
+
+                    var backupTargets: [URL] = [execURL, sigURL]
+                    for tw in selectedTweaks {
+                        let baseDir = Self.vaultDirectory.appendingPathComponent(tw.storedFolderName)
+                        for relDylib in tw.dylibRelativePaths {
+                            let name = (relDylib as NSString).lastPathComponent
+                            backupTargets.append(fwDir.appendingPathComponent(name))
+                        }
+                        for relFw in tw.frameworkRelativePaths {
+                            let name = (relFw as NSString).lastPathComponent
+                            backupTargets.append(fwDir.appendingPathComponent(name))
+                        }
+                        for relBundle in tw.bundleRelativePaths {
+                            let name = (relBundle as NSString).lastPathComponent
+                            backupTargets.append(appBundle.appendingPathComponent(name))
+                        }
+                        _ = baseDir
+                    }
+
+                    let undoLabel = selectedTweaks.count == 1
+                        ? "Tiêm Tweak \(selectedTweaks[0].displayName)"
+                        : "Tiêm \(selectedTweaks.count) Tweak"
+                    let undoStep = IPAWorkspaceStore.createUndoStep(label: undoLabel, for: backupTargets, rootBackupDir: backupDir)
+
+                    var outLogs: [String] = []
+                    for (idx, tw) in selectedTweaks.enumerated() {
+                        let baseDir = Self.vaultDirectory.appendingPathComponent(tw.storedFolderName)
+                        let prog = 0.25 + 0.7 * (Double(idx + 1) / Double(max(selectedTweaks.count, 1)))
+                        Task { @MainActor [weak workspace] in
+                            workspace?.busyProgress = prog
+                            workspace?.busyDetail = "Tiêm \(tw.displayName)..."
+                        }
+
+                        // 1. Copy .bundle tài nguyên vào gốc .app
+                        for relBundle in tw.bundleRelativePaths {
+                            let src = baseDir.appendingPathComponent(relBundle)
+                            let dest = appBundle.appendingPathComponent(src.lastPathComponent)
+                            if fm.fileExists(atPath: src.path) {
+                                if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+                                try fm.copyItem(at: src, to: dest)
+                                outLogs.append("✓ Chép resource: \(src.lastPathComponent)")
+                            }
+                        }
+
+                        // 2. Copy .framework vào Frameworks/
+                        for relFw in tw.frameworkRelativePaths {
+                            let src = baseDir.appendingPathComponent(relFw)
+                            let dest = fwDir.appendingPathComponent(src.lastPathComponent)
+                            if fm.fileExists(atPath: src.path) {
+                                if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+                                try fm.copyItem(at: src, to: dest)
+                                outLogs.append("✓ Chép framework: \(src.lastPathComponent)")
+                            }
+                        }
+
+                        // 3. Inject từng .dylib vào Mach-O
+                        for relDylib in tw.dylibRelativePaths {
+                            let src = baseDir.appendingPathComponent(relDylib)
+                            guard fm.fileExists(atPath: src.path) else { continue }
+                            let msg = try MachODylibInjector.inject(
+                                dylibSourceURL: src,
+                                into: appBundle,
+                                executableName: execName,
+                                weakLoad: weakLoad
+                            )
+                            let injectedDest = fwDir.appendingPathComponent(src.lastPathComponent)
+                            if fixSub {
+                                let fixedCount = MachODylibManager.autoFixSubstratePaths(in: injectedDest)
+                                if fixedCount > 0 {
+                                    outLogs.append("✓ Đã chuyển \(fixedCount) đường dẫn Substrate sang @rpath trong \(src.lastPathComponent)")
+                                }
+                            }
+                            outLogs.append("✓ \(msg)")
+                        }
+                    }
+
+                    return (undoStep, outLogs)
+                }.value
+
+                workspace.pushUndoStep(step)
+                for l in logs.reversed() { workspace.changeLog.insert(l, at: 0) }
+                workspace.isBusy = false
+                workspace.refreshWorkspace()
+                Haptics.success()
+                workspace.showToast("Đã tiêm xong \(selectedTweaks.count) Tweak vào IPA")
+            } catch {
+                workspace.isBusy = false
+                Haptics.error()
+                workspace.alertMessage = "Lỗi tiêm Tweak: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - Minimalist UI: Tweak Vault & Batch .DEB / .DYLIB Injector
+struct TweakVaultView: View {
+    let tweakVault: TweakVaultStore
+    let workspace: IPAWorkspaceStore
+
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var useWeakLoad = false
+
+    private var selectedTweaks: [StoredTweakItem] {
+        tweakVault.tweaks.filter { selectedIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        List {
+            if tweakVault.tweaks.isEmpty {
+                Section {
+                    ContentUnavailableView {
+                        Label("Kho Tweak trống", systemImage: "syringe")
+                    } description: {
+                        Text("Nhập file .deb hoặc .dylib để lưu trữ và tiêm hàng loạt vào bất kỳ IPA nào (tự động giải nén .deb, chép .bundle/.framework và vá đường dẫn CydiaSubstrate).")
+                    } actions: {
+                        Button {
+                            pickTweakFiles()
+                        } label: {
+                            Label("Nhập .DEB hoặc .DYLIB", systemImage: "plus")
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                Section {
+                    Toggle("Dùng LC_LOAD_WEAK_DYLIB (An toàn)", isOn: $useWeakLoad)
+                    Toggle("Tự vá đường dẫn Substrate sang @rpath", isOn: Bindable(tweakVault).autoRewriteSubstrate)
+
+                    if workspace.summary != nil && !selectedTweaks.isEmpty {
+                        Button {
+                            tweakVault.injectTweaks(selectedTweaks, weakLoad: useWeakLoad, into: workspace)
+                            selectedIDs.removeAll()
+                        } label: {
+                            Label(
+                                "Tiêm \(selectedTweaks.count) Tweak đã chọn vào IPA",
+                                systemImage: "bolt.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(Color.blue)
+                    }
+                } header: {
+                    Text("Tùy chọn tiêm Tweak")
+                } footer: {
+                    Text(workspace.summary == nil
+                         ? "Mở một file .ipa trước để bật nút tiêm."
+                         : "Chạm để chọn một hoặc nhiều tweak rồi bấm Tiêm vào IPA.")
+                }
+
+                Section("Kho Tweak đã lưu (\(tweakVault.tweaks.count))") {
+                    ForEach(tweakVault.tweaks) { item in
+                        let isSelected = selectedIDs.contains(item.id)
+                        Button {
+                            if isSelected { selectedIDs.remove(item.id) }
+                            else { selectedIDs.insert(item.id) }
+                            Haptics.selection()
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? Color.blue : Color.secondary)
+                                    .padding(.top, 2)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(item.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(item.kind.rawValue)
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background((item.kind == .deb ? Color.purple : Color.blue).opacity(0.16), in: Capsule())
+                                            .foregroundStyle(item.kind == .deb ? Color.purple : Color.blue)
+                                        if item.requiresSubstrate {
+                                            Text("Substrate")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.orange.opacity(0.16), in: Capsule())
+                                                .foregroundStyle(Color.orange)
+                                        }
+                                    }
+
+                                    Text("v\(item.version) • \(item.formattedSize) • \(item.dylibRelativePaths.count) dylib, \(item.bundleRelativePaths.count) bundle")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+
+                                    if !item.descriptionText.isEmpty {
+                                        Text(item.descriptionText)
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                selectedIDs.remove(item.id)
+                                tweakVault.deleteTweak(item)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Kho Tweak (.deb/.dylib)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    pickTweakFiles()
+                } label: {
+                    if tweakVault.isImporting {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "plus")
+                    }
+                }
+                .disabled(tweakVault.isImporting)
+            }
+        }
+    }
+
+    private func pickTweakFiles() {
+        Haptics.light()
+        var types: [UTType] = [.data, .item]
+        for ext in ["deb", "dylib"] {
+            if let t = UTType(filenameExtension: ext) { types.insert(t, at: 0) }
+        }
+        NativeFilePicker.shared.pick(allowsMultiple: true, types: types) { urls in
+            tweakVault.importTweakFiles(urls)
+        }
+    }
+}
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE C: DEEP MACH-O ANALYZER, OBJC CLASS/METHOD
+// DUMPER, BINARY INTELLIGENCE SCANNER & STREAMING HEX VIEWER / ARM64 PATCHER
+// ============================================================================
+
+// MARK: - Deep Mach-O Structures (Segments, Sections, UUID, CodeSignature SuperBlob)
+struct MachOSectionEntry: Identifiable, Hashable, Sendable {
+    var id: String { "\(segmentName).\(sectionName)_\(fileOffset)" }
+    let segmentName: String
+    let sectionName: String
+    let vmAddress: UInt64
+    let size: UInt64
+    let fileOffset: UInt32
+    let flags: UInt32
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(size, UInt64(Int64.max))), countStyle: .file)
+    }
+
+    var formattedAddress: String {
+        String(format: "0x%llX", vmAddress)
+    }
+}
+
+struct MachOSegmentEntry: Identifiable, Hashable, Sendable {
+    var id: String { "\(name)_\(fileOffset)" }
+    let name: String
+    let vmAddress: UInt64
+    let vmSize: UInt64
+    let fileOffset: UInt64
+    let fileSize: UInt64
+    let maxProt: UInt32
+    let initProt: UInt32
+    let sections: [MachOSectionEntry]
+
+    var protectionString: String {
+        let r = (initProt & 0x1) != 0 ? "r" : "-"
+        let w = (initProt & 0x2) != 0 ? "w" : "-"
+        let x = (initProt & 0x4) != 0 ? "x" : "-"
+        return "\(r)\(w)\(x)"
+    }
+
+    var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(fileSize, UInt64(Int64.max))), countStyle: .file)
+    }
+}
+
+struct CodeSignatureBlobDetail: Identifiable, Hashable, Sendable {
+    var id: String { "\(slot)_\(offset)" }
+    let slot: UInt32
+    let magic: UInt32
+    let offset: UInt32
+    let length: UInt32
+    let slotName: String
+}
+
+struct CodeSignatureSummary: Sendable {
+    let identifier: String?
+    let teamID: String?
+    let hashTypeName: String
+    let cdHashHex: String?
+    let flags: UInt32
+    let isAdHoc: Bool
+    let isHardenedRuntime: Bool
+    let isLinkerSigned: Bool
+    let blobs: [CodeSignatureBlobDetail]
+}
+
+struct MachODeepReport: Sendable {
+    let binaryURL: URL
+    let binaryName: String
+    let fileSizeBytes: Int64
+    let isFatBinary: Bool
+    let architectures: [String]
+    let primarySliceOffset: UInt64
+    let uuid: String?
+    let isPIE: Bool
+    let hasMainEntryPoint: Bool
+    let entryOffset: UInt64?
+    let sourceVersion: String?
+    let minOS: String?
+    let sdkVersion: String?
+    let cryptID: UInt32?
+    let segments: [MachOSegmentEntry]
+    let totalLoadCommands: Int
+    let usedHeaderBytes: Int
+    let freeHeaderPaddingBytes: Int
+    let codeSignature: CodeSignatureSummary?
+    let objcClassCountEstimate: Int
+    let objcMethodCountEstimate: Int
+
+    var totalSectionsCount: Int {
+        segments.reduce(0) { $0 + $1.sections.count }
+    }
+}
+
+// MARK: - Deep Mach-O Parser (Segments, Sections, UUID, Entry, Header Space, CodeSignature)
+enum MachODeepAnalyzer {
+    private static func readU16LE(_ d: Data, _ off: Int) -> UInt16 {
+        let b = d.startIndex + off
+        return UInt16(d[b]) | (UInt16(d[b + 1]) << 8)
+    }
+
+    private static func readU32LE(_ d: Data, _ off: Int) -> UInt32 {
+        MachOInspector.readU32LE(d, off)
+    }
+
+    private static func readU32BE(_ d: Data, _ off: Int) -> UInt32 {
+        MachOInspector.readU32BE(d, off)
+    }
+
+    private static func readU64LE(_ d: Data, _ off: Int) -> UInt64 {
+        let lo = UInt64(readU32LE(d, off))
+        let hi = UInt64(readU32LE(d, off + 4))
+        return lo | (hi << 32)
+    }
+
+    private static func readFixedCString(_ d: Data, _ off: Int, maxLen: Int) -> String {
+        let s = d.startIndex + off
+        let e = min(s + maxLen, d.endIndex)
+        guard s < e else { return "" }
+        let bytes = d[s..<e].prefix(while: { $0 != 0 })
+        return String(data: bytes, encoding: .utf8) ?? ""
+    }
+
+    private static func decodePackedVersion(_ raw: UInt32) -> String {
+        let major = (raw >> 16) & 0xFFFF
+        let minor = (raw >> 8) & 0xFF
+        let patch = raw & 0xFF
+        return patch > 0 ? "\(major).\(minor).\(patch)" : "\(major).\(minor)"
+    }
+
+    private static func decodeSourceVersion(_ raw: UInt64) -> String {
+        let a = (raw >> 40) & 0xFFFFFF
+        let b = (raw >> 30) & 0x3FF
+        let c = (raw >> 20) & 0x3FF
+        let d = (raw >> 10) & 0x3FF
+        let e = raw & 0x3FF
+        if e > 0 { return "\(a).\(b).\(c).\(d).\(e)" }
+        if d > 0 { return "\(a).\(b).\(c).\(d)" }
+        return "\(a).\(b).\(c)"
+    }
+
+    private static func archName(cpuType: UInt32, cpuSubType: UInt32) -> String {
+        let sub = cpuSubType & 0x00FFFFFF
+        switch cpuType {
+        case 0x0100000C: return sub == 2 ? "arm64e" : "arm64"
+        case 0x01000007: return "x86_64"
+        case 0x0000000C: return "armv7"
+        default: return String(format: "0x%X", cpuType)
+        }
+    }
+
+    static func analyze(binaryURL: URL) -> MachODeepReport? {
+        guard let handle = try? FileHandle(forReadingFrom: binaryURL) else { return nil }
+        defer { try? handle.close() }
+
+        let fileSize = Int64((try? handle.seekToEnd()) ?? 0)
+        try? handle.seek(toOffset: 0)
+        guard let probe = try? handle.read(upToCount: 4096), probe.count >= 32 else { return nil }
+
+        let magicLE = readU32LE(probe, 0)
+        let magicBE = readU32BE(probe, 0)
+        var isFat = false
+        var sliceOffsets: [UInt64] = []
+        var archs: [String] = []
+
+        if magicBE == 0xCAFEBABE {
+            isFat = true
+            let nfat = Int(readU32BE(probe, 4))
+            for i in 0..<min(nfat, 8) {
+                let off = 8 + i * 20
+                guard off + 20 <= probe.count else { break }
+                let cpu = readU32BE(probe, off)
+                let sub = readU32BE(probe, off + 4)
+                let sOff = UInt64(readU32BE(probe, off + 8))
+                archs.append(archName(cpuType: cpu, cpuSubType: sub))
+                sliceOffsets.append(sOff)
+            }
+        } else if magicLE == 0xFEEDFACF {
+            let cpu = readU32LE(probe, 4)
+            let sub = readU32LE(probe, 8)
+            archs.append(archName(cpuType: cpu, cpuSubType: sub))
+            sliceOffsets.append(0)
+        } else {
+            return nil
+        }
+
+        let primarySlice = sliceOffsets.first ?? 0
+        try? handle.seek(toOffset: primarySlice)
+        guard let header = try? handle.read(upToCount: 32), header.count == 32,
+              readU32LE(header, 0) == 0xFEEDFACF else { return nil }
+
+        let ncmds = Int(readU32LE(header, 16))
+        let sizeofcmds = Int(readU32LE(header, 20))
+        let headerFlags = readU32LE(header, 24)
+        let isPIE = (headerFlags & 0x00200000) != 0
+
+        let readLen = min(sizeofcmds, 2_500_000)
+        guard let cmdData = try? handle.read(upToCount: readLen) else { return nil }
+
+        var segments: [MachOSegmentEntry] = []
+        var uuidString: String?
+        var minOS: String?
+        var sdkVersion: String?
+        var sourceVersion: String?
+        var cryptID: UInt32?
+        var entryOff: UInt64?
+        var codeSigOff: UInt32?
+        var codeSigSize: UInt32?
+        var minFirstSectionOffset = UInt32.max
+        var objcClassSecSize: UInt64 = 0
+        var objcMethSecSize: UInt64 = 0
+
+        var pos = 0
+        for _ in 0..<ncmds {
+            guard pos + 8 <= cmdData.count else { break }
+            let cmd = readU32LE(cmdData, pos)
+            let cmdsize = Int(readU32LE(cmdData, pos + 4))
+            guard cmdsize >= 8, pos + cmdsize <= cmdData.count else { break }
+
+            switch cmd {
+            case 0x19: // LC_SEGMENT_64
+                if cmdsize >= 72 {
+                    let segName = readFixedCString(cmdData, pos + 8, maxLen: 16)
+                    let vmAddr = readU64LE(cmdData, pos + 24)
+                    let vmSize = readU64LE(cmdData, pos + 32)
+                    let fOff = readU64LE(cmdData, pos + 40)
+                    let fSize = readU64LE(cmdData, pos + 48)
+                    let maxP = readU32LE(cmdData, pos + 56)
+                    let initP = readU32LE(cmdData, pos + 60)
+                    let nsects = Int(readU32LE(cmdData, pos + 64))
+
+                    var secs: [MachOSectionEntry] = []
+                    for s in 0..<min(nsects, 256) {
+                        let sp = pos + 72 + s * 80
+                        guard sp + 80 <= pos + cmdsize else { break }
+                        let sName = readFixedCString(cmdData, sp, maxLen: 16)
+                        let sSeg = readFixedCString(cmdData, sp + 16, maxLen: 16)
+                        let sAddr = readU64LE(cmdData, sp + 32)
+                        let sSize = readU64LE(cmdData, sp + 40)
+                        let sOff = readU32LE(cmdData, sp + 48)
+                        let sFlags = readU32LE(cmdData, sp + 64)
+                        if sOff > 0 && sOff < minFirstSectionOffset {
+                            minFirstSectionOffset = sOff
+                        }
+                        if sName == "__objc_classname" { objcClassSecSize = sSize }
+                        if sName == "__objc_methname" { objcMethSecSize = sSize }
+                        secs.append(MachOSectionEntry(
+                            segmentName: sSeg,
+                            sectionName: sName,
+                            vmAddress: sAddr,
+                            size: sSize,
+                            fileOffset: sOff,
+                            flags: sFlags
+                        ))
+                    }
+                    segments.append(MachOSegmentEntry(
+                        name: segName,
+                        vmAddress: vmAddr,
+                        vmSize: vmSize,
+                        fileOffset: fOff,
+                        fileSize: fSize,
+                        maxProt: maxP,
+                        initProt: initP,
+                        sections: secs
+                    ))
+                }
+
+            case 0x1B: // LC_UUID
+                if cmdsize >= 24 {
+                    let b = cmdData.startIndex + pos + 8
+                    let bytes = Array(cmdData[b..<(b + 16)])
+                    uuidString = String(
+                        format: "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                        bytes[0], bytes[1], bytes[2], bytes[3],
+                        bytes[4], bytes[5], bytes[6], bytes[7],
+                        bytes[8], bytes[9], bytes[10], bytes[11],
+                        bytes[12], bytes[13], bytes[14], bytes[15]
+                    )
+                }
+
+            case 0x2A: // LC_SOURCE_VERSION
+                if cmdsize >= 16 {
+                    sourceVersion = decodeSourceVersion(readU64LE(cmdData, pos + 8))
+                }
+
+            case 0x32: // LC_BUILD_VERSION
+                if cmdsize >= 20 {
+                    minOS = decodePackedVersion(readU32LE(cmdData, pos + 12))
+                    sdkVersion = decodePackedVersion(readU32LE(cmdData, pos + 16))
+                }
+
+            case 0x24, 0x25: // LC_VERSION_MIN_IPHONEOS / MACOSX
+                if cmdsize >= 16 {
+                    if minOS == nil { minOS = decodePackedVersion(readU32LE(cmdData, pos + 8)) }
+                    if sdkVersion == nil { sdkVersion = decodePackedVersion(readU32LE(cmdData, pos + 12)) }
+                }
+
+            case 0x2C, 0x21: // LC_ENCRYPTION_INFO_64 / 32
+                if cmdsize >= 20 {
+                    cryptID = readU32LE(cmdData, pos + 16)
+                }
+
+            case 0x80000028: // LC_MAIN
+                if cmdsize >= 16 {
+                    entryOff = readU64LE(cmdData, pos + 8)
+                }
+
+            case 0x1D: // LC_CODE_SIGNATURE
+                if cmdsize >= 16 {
+                    codeSigOff = readU32LE(cmdData, pos + 8)
+                    codeSigSize = readU32LE(cmdData, pos + 12)
+                }
+
+            default:
+                break
+            }
+
+            pos += cmdsize
+        }
+
+        let usedHeader = 32 + sizeofcmds
+        let freePadding: Int
+        if minFirstSectionOffset != UInt32.max && Int(minFirstSectionOffset) >= usedHeader {
+            freePadding = Int(minFirstSectionOffset) - usedHeader
+        } else {
+            freePadding = 0
+        }
+
+        var sigSummary: CodeSignatureSummary?
+        if let off = codeSigOff, let sz = codeSigSize {
+            sigSummary = parseCodeSignatureSuperBlob(handle: handle, sliceOffset: primarySlice, dataOff: off, dataSize: sz)
+        }
+
+        return MachODeepReport(
+            binaryURL: binaryURL,
+            binaryName: binaryURL.lastPathComponent,
+            fileSizeBytes: fileSize,
+            isFatBinary: isFat,
+            architectures: archs,
+            primarySliceOffset: primarySlice,
+            uuid: uuidString,
+            isPIE: isPIE,
+            hasMainEntryPoint: entryOff != nil,
+            entryOffset: entryOff,
+            sourceVersion: sourceVersion,
+            minOS: minOS,
+            sdkVersion: sdkVersion,
+            cryptID: cryptID,
+            segments: segments,
+            totalLoadCommands: ncmds,
+            usedHeaderBytes: usedHeader,
+            freeHeaderPaddingBytes: freePadding,
+            codeSignature: sigSummary,
+            objcClassCountEstimate: Int(objcClassSecSize / 24),
+            objcMethodCountEstimate: Int(objcMethSecSize / 18)
+        )
+    }
+
+    private static func parseCodeSignatureSuperBlob(
+        handle: FileHandle,
+        sliceOffset: UInt64,
+        dataOff: UInt32,
+        dataSize: UInt32
+    ) -> CodeSignatureSummary? {
+        guard dataSize >= 20, dataSize <= 4_000_000 else { return nil }
+        try? handle.seek(toOffset: sliceOffset + UInt64(dataOff))
+        guard let sigData = try? handle.read(upToCount: Int(dataSize)), sigData.count >= 20 else { return nil }
+        guard readU32BE(sigData, 0) == 0xFADE0CC0 else { return nil }
+
+        let blobCount = Int(readU32BE(sigData, 8))
+        var blobs: [CodeSignatureBlobDetail] = []
+        var identifier: String?
+        var teamID: String?
+        var hashTypeName = "Unknown"
+        var cdHashHex: String?
+        var cdFlags: UInt32 = 0
+
+        for i in 0..<min(blobCount, 48) {
+            let ep = 12 + i * 8
+            guard ep + 8 <= sigData.count else { break }
+            let slot = readU32BE(sigData, ep)
+            let bOff = Int(readU32BE(sigData, ep + 4))
+            guard bOff >= 0, bOff + 8 <= sigData.count else { continue }
+            let magic = readU32BE(sigData, bOff)
+            let length = readU32BE(sigData, bOff + 4)
+
+            blobs.append(CodeSignatureBlobDetail(
+                slot: slot,
+                magic: magic,
+                offset: UInt32(bOff),
+                length: length,
+                slotName: codeSigSlotName(slot: slot, magic: magic)
+            ))
+
+            // CodeDirectory (0xFADE0C02)
+            if magic == 0xFADE0C02 && slot == 0 && bOff + 44 <= sigData.count {
+                let cdLen = Int(length)
+                let version = readU32BE(sigData, bOff + 8)
+                cdFlags = readU32BE(sigData, bOff + 12)
+                let identOffset = Int(readU32BE(sigData, bOff + 20))
+                let hashType = sigData[sigData.startIndex + bOff + 37]
+                hashTypeName = codeSigHashName(hashType)
+
+                if identOffset > 0 && bOff + identOffset < sigData.count {
+                    let s = sigData.startIndex + bOff + identOffset
+                    let stop = sigData[s..<sigData.endIndex].firstIndex(of: 0) ?? sigData.endIndex
+                    identifier = String(data: sigData[s..<stop], encoding: .utf8)
+                }
+
+                if version >= 0x20200 && bOff + 52 <= sigData.count {
+                    let teamOffset = Int(readU32BE(sigData, bOff + 48))
+                    if teamOffset > 0 && bOff + teamOffset < sigData.count {
+                        let s = sigData.startIndex + bOff + teamOffset
+                        let stop = sigData[s..<sigData.endIndex].firstIndex(of: 0) ?? sigData.endIndex
+                        let t = String(data: sigData[s..<stop], encoding: .utf8)
+                        if let t, !t.isEmpty { teamID = t }
+                    }
+                }
+
+                if bOff + cdLen <= sigData.count && cdLen > 0 {
+                    let cdSlice = sigData[(sigData.startIndex + bOff)..<(sigData.startIndex + bOff + cdLen)]
+                    let digest = SHA256.hash(data: cdSlice)
+                    cdHashHex = digest.prefix(20).map { String(format: "%02x", $0) }.joined()
+                }
+            }
+        }
+
+        return CodeSignatureSummary(
+            identifier: identifier,
+            teamID: teamID,
+            hashTypeName: hashTypeName,
+            cdHashHex: cdHashHex,
+            flags: cdFlags,
+            isAdHoc: (cdFlags & 0x0002) != 0,
+            isHardenedRuntime: (cdFlags & 0x10000) != 0,
+            isLinkerSigned: (cdFlags & 0x20000) != 0,
+            blobs: blobs
+        )
+    }
+
+    private static func codeSigSlotName(slot: UInt32, magic: UInt32) -> String {
+        switch slot {
+        case 0: return "CodeDirectory (Primary)"
+        case 2: return "Requirements"
+        case 5: return "Entitlements (XML)"
+        case 7: return "Entitlements (DER)"
+        case 0x1000: return "Alternate CodeDirectory (SHA-256)"
+        case 0x10000: return "CMS Signature (PKCS#7)"
+        default:
+            if magic == 0xFADE7171 { return "Entitlements XML" }
+            if magic == 0xFADE0B01 { return "CMS Signature" }
+            return String(format: "Slot 0x%X", slot)
+        }
+    }
+
+    private static func codeSigHashName(_ hashType: UInt8) -> String {
+        switch hashType {
+        case 1: return "SHA-1"
+        case 2: return "SHA-256"
+        case 3: return "SHA-256 (Truncated)"
+        case 4: return "SHA-384"
+        default: return "Type \(hashType)"
+        }
+    }
+}
+
+// MARK: - Objective-C Class & Method Name Extractor (__TEXT,__objc_classname / __objc_methname)
+struct ObjCSymbolDump: Sendable {
+    let classNames: [String]
+    let methodNames: [String]
+    let wasClassTruncated: Bool
+    let wasMethodTruncated: Bool
+}
+
+enum ObjCSymbolDumper {
+    static func dump(from report: MachODeepReport, maxClasses: Int = 2500, maxMethods: Int = 4000) -> ObjCSymbolDump {
+        guard let handle = try? FileHandle(forReadingFrom: report.binaryURL) else {
+            return ObjCSymbolDump(classNames: [], methodNames: [], wasClassTruncated: false, wasMethodTruncated: false)
+        }
+        defer { try? handle.close() }
+
+        let allSections = report.segments.flatMap(\.sections)
+        let classSec = allSections.first(where: { $0.sectionName == "__objc_classname" })
+        let methSec = allSections.first(where: { $0.sectionName == "__objc_methname" })
+
+        let (classes, classTrunc) = readNullTerminatedStrings(
+            handle: handle,
+            sliceOffset: report.primarySliceOffset,
+            section: classSec,
+            maxItems: maxClasses,
+            maxReadBytes: 2_500_000
+        )
+        let (methods, methTrunc) = readNullTerminatedStrings(
+            handle: handle,
+            sliceOffset: report.primarySliceOffset,
+            section: methSec,
+            maxItems: maxMethods,
+            maxReadBytes: 3_500_000
+        )
+
+        return ObjCSymbolDump(
+            classNames: classes,
+            methodNames: methods,
+            wasClassTruncated: classTrunc,
+            wasMethodTruncated: methTrunc
+        )
+    }
+
+    private static func readNullTerminatedStrings(
+        handle: FileHandle,
+        sliceOffset: UInt64,
+        section: MachOSectionEntry?,
+        maxItems: Int,
+        maxReadBytes: Int
+    ) -> ([String], Bool) {
+        guard let sec = section, sec.fileOffset > 0, sec.size > 0 else { return ([], false) }
+        let readLen = Int(min(sec.size, UInt64(maxReadBytes)))
+        try? handle.seek(toOffset: sliceOffset + UInt64(sec.fileOffset))
+        guard let data = try? handle.read(upToCount: readLen), !data.isEmpty else { return ([], false) }
+
+        var results: [String] = []
+        results.reserveCapacity(min(maxItems, 512))
+        var startIdx = data.startIndex
+        let endIdx = data.endIndex
+        var truncated = sec.size > UInt64(maxReadBytes)
+
+        while startIdx < endIdx {
+            guard let zeroIdx = data[startIdx..<endIdx].firstIndex(of: 0) else { break }
+            let len = zeroIdx - startIdx
+            if len >= 2 && len <= 200,
+               let str = String(data: data[startIdx..<zeroIdx], encoding: .ascii) {
+                results.append(str)
+                if results.count >= maxItems {
+                    truncated = true
+                    break
+                }
+            }
+            startIdx = zeroIdx + 1
+        }
+        return (results, truncated)
+    }
+}
+
+// MARK: - Categorized Binary Intelligence Scanner (Endpoints, Secrets, Jailbreak, Tracking)
+enum BinaryIntelCategory: String, CaseIterable, Identifiable, Sendable {
+    case endpoints = "API & Endpoint"
+    case jailbreak = "Chống Jailbreak"
+    case tracking = "Quảng cáo & Theo dõi"
+    case secrets = "Khóa / Token nghi ngờ"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .endpoints: return "network"
+        case .jailbreak: return "exclamationmark.shield.fill"
+        case .tracking: return "eye.trianglebadge.exclamationmark"
+        case .secrets: return "key.fill"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .endpoints: return Color.blue
+        case .jailbreak: return Color.orange
+        case .tracking: return Color.purple
+        case .secrets: return Color.red
+        }
+    }
+}
+
+struct BinaryIntelFinding: Identifiable, Hashable, Sendable {
+    var id: String { "\(category.rawValue)|\(value)" }
+    let category: BinaryIntelCategory
+    let value: String
+    let hint: String
+}
+
+enum BinaryIntelScanner {
+    private static let jailbreakIndicators: [(token: String, hint: String)] = [
+        ("/Applications/Cydia.app", "Kiểm tra sự tồn tại của Cydia"),
+        ("/Applications/Sileo.app", "Kiểm tra sự tồn tại của Sileo"),
+        ("/Applications/Zebra.app", "Kiểm tra sự tồn tại của Zebra"),
+        ("/Library/MobileSubstrate", "Kiểm tra MobileSubstrate"),
+        ("/var/jb/", "Kiểm tra Jailbreak Rootless (/var/jb)"),
+        ("/usr/sbin/sshd", "Kiểm tra dịch vụ SSH"),
+        ("/bin/bash", "Kiểm tra shell /bin/bash"),
+        ("cydia://", "Kiểm tra URL Scheme Cydia"),
+        ("sileo://", "Kiểm tra URL Scheme Sileo"),
+        ("FridaGadget", "Phát hiện công cụ Frida"),
+        ("DYLD_INSERT_LIBRARIES", "Kiểm tra biến môi trường inject dylib"),
+        ("SubstrateLoader", "Phát hiện SubstrateLoader"),
+        ("libhooker", "Phát hiện libhooker"),
+        ("ellekit", "Phát hiện ElleKit")
+    ]
+
+    private static let trackingIndicators: [(token: String, hint: String)] = [
+        ("googleads", "Google AdMob / Google Ads"),
+        ("doubleclick.net", "Google DoubleClick Tracking"),
+        ("appsflyer", "AppsFlyer Attribution SDK"),
+        ("adjust.com", "Adjust Tracking SDK"),
+        ("amplitude.com", "Amplitude Analytics"),
+        ("mixpanel.com", "Mixpanel Analytics"),
+        ("facebook.com/tr", "Facebook Pixel / Graph Tracking"),
+        ("graph.facebook.com", "Facebook SDK"),
+        ("app-measurement.com", "Firebase / Google Analytics"),
+        ("branch.io", "Branch DeepLink & Attribution"),
+        ("applovin", "AppLovin Ads SDK"),
+        ("unityads", "Unity Ads SDK"),
+        ("vungle", "Vungle / Liftoff Ads SDK"),
+        ("ironsrc", "ironSource Ads SDK"),
+        ("sentry.io", "Sentry Telemetry / Crash")
+    ]
+
+    static func scan(binaryURL: URL, maxPerCategory: Int = 80) -> [BinaryIntelFinding] {
+        guard let handle = try? FileHandle(forReadingFrom: binaryURL) else { return [] }
+        defer { try? handle.close() }
+
+        var counts: [BinaryIntelCategory: Int] = [:]
+        var seen: Set<String> = []
+        var findings: [BinaryIntelFinding] = []
+
+        let chunkSize = 512 * 1024
+        let maxBytes = 48 * 1024 * 1024
+        var scanned = 0
+        var buffer: [UInt8] = []
+        buffer.reserveCapacity(260)
+
+        func addFinding(_ category: BinaryIntelCategory, value: String, hint: String) {
+            let current = counts[category] ?? 0
+            guard current < maxPerCategory else { return }
+            let key = "\(category.rawValue)|\(value)"
+            guard !seen.contains(key) else { return }
+            seen.insert(key)
+            counts[category] = current + 1
+            findings.append(BinaryIntelFinding(category: category, value: value, hint: hint))
+        }
+
+        func inspectString(_ s: String) {
+            let lower = s.lowercased()
+
+            // 1. Jailbreak indicators
+            for ind in jailbreakIndicators where lower.contains(ind.token.lowercased()) {
+                addFinding(.jailbreak, value: String(s.prefix(160)), hint: ind.hint)
+                return
+            }
+
+            // 2. Tracking / Ad SDK
+            for ind in trackingIndicators where lower.contains(ind.token) {
+                addFinding(.tracking, value: String(s.prefix(160)), hint: ind.hint)
+                return
+            }
+
+            // 3. Potential hardcoded secrets / keys
+            if s.hasPrefix("AIza") && s.count >= 30 && s.count <= 48 {
+                addFinding(.secrets, value: s, hint: "Google API Key")
+                return
+            }
+            if s.hasPrefix("AKIA") && s.count == 20 {
+                addFinding(.secrets, value: s, hint: "AWS Access Key ID")
+                return
+            }
+            if (s.hasPrefix("sk_live_") || s.hasPrefix("pk_live_")) && s.count >= 24 {
+                addFinding(.secrets, value: String(s.prefix(80)), hint: "Stripe Key")
+                return
+            }
+            if s.hasPrefix("eyJ") && s.contains(".") && s.count >= 50 && s.count <= 220 {
+                addFinding(.secrets, value: String(s.prefix(120)), hint: "Chuỗi JWT / Base64 JSON")
+                return
+            }
+
+            // 4. API endpoints
+            if let range = s.range(of: "https://") ?? s.range(of: "http://") {
+                var candidate = String(s[range.lowerBound...])
+                let stopChars = CharacterSet(charactersIn: " \"'<>\\)}\n\r\t")
+                if let stop = candidate.rangeOfCharacter(from: stopChars) {
+                    candidate = String(candidate[..<stop.lowerBound])
+                }
+                if candidate.count >= 12 && candidate.contains(".")
+                    && !candidate.contains("apple.com/DTDs")
+                    && !candidate.contains("w3.org/")
+                    && !candidate.contains("ns.adobe.com") {
+                    addFinding(.endpoints, value: candidate, hint: "Đường dẫn mạng nhúng trong Binary")
+                }
+            }
+        }
+
+        func flushBuffer() {
+            if buffer.count >= 6 && buffer.count <= 260,
+               let str = String(bytes: buffer, encoding: .ascii) {
+                inspectString(str)
+            }
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        while scanned < maxBytes {
+            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+            scanned += chunk.count
+            chunk.withUnsafeBytes { raw in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                for i in 0..<raw.count {
+                    let b = ptr[i]
+                    if b >= 32 && b <= 126 {
+                        if buffer.count < 260 { buffer.append(b) }
+                    } else if !buffer.isEmpty {
+                        flushBuffer()
+                    }
+                }
+            }
+        }
+        flushBuffer()
+        return findings
+    }
+}
+
+// MARK: - Streaming Paged Hex Engine & ARM64 Binary Patcher
+struct ARM64PatchPreset: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let hexBytes: String
+    let detail: String
+
+    static let presets: [ARM64PatchPreset] = [
+        ARM64PatchPreset(id: "nop", title: "NOP (Bỏ qua 1 lệnh)", hexBytes: "1F 20 03 D5", detail: "ARM64 NOP (4 byte)"),
+        ARM64PatchPreset(id: "ret", title: "RET (Thoát hàm ngay)", hexBytes: "C0 03 5F D6", detail: "ARM64 RET (4 byte)"),
+        ARM64PatchPreset(id: "ret_true", title: "Trả về TRUE (1)", hexBytes: "20 00 80 D2 C0 03 5F D6", detail: "MOV X0, #1 ; RET (8 byte)"),
+        ARM64PatchPreset(id: "ret_false", title: "Trả về FALSE (0)", hexBytes: "00 00 80 D2 C0 03 5F D6", detail: "MOV X0, #0 ; RET (8 byte)"),
+        ARM64PatchPreset(id: "ret_max", title: "Trả về 999999", hexBytes: "E0 47 88 D2 E0 01 A0 F2 C0 03 5F D6", detail: "MOVZ/MOVK X0 ; RET (12 byte)")
+    ]
+}
+
+struct HexSearchMatch: Identifiable, Hashable, Sendable {
+    var id: UInt64 { offset }
+    let offset: UInt64
+    let previewHex: String
+}
+
+enum StreamingHexEngine {
+    static let pageSize: Int = 4096
+
+    static func fileSize(url: URL) -> UInt64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sz = attrs[.size] as? NSNumber else { return 0 }
+        return sz.uint64Value
+    }
+
+    static func readPage(url: URL, offset: UInt64, length: Int = pageSize) -> Data {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: offset)
+        return (try? handle.read(upToCount: length)) ?? Data()
+    }
+
+    static func parseHexString(_ raw: String) -> Data? {
+        let cleaned = raw
+            .replacingOccurrences(of: "0x", with: "")
+            .replacingOccurrences(of: "0X", with: "")
+            .filter { $0.isHexDigit }
+        guard !cleaned.isEmpty, cleaned.count % 2 == 0 else { return nil }
+        var bytes = Data(capacity: cleaned.count / 2)
+        var idx = cleaned.startIndex
+        while idx < cleaned.endIndex {
+            let next = cleaned.index(idx, offsetBy: 2)
+            guard let b = UInt8(cleaned[idx..<next], radix: 16) else { return nil }
+            bytes.append(b)
+            idx = next
+        }
+        return bytes
+    }
+
+    static func searchHexPattern(url: URL, pattern: Data, maxMatches: Int = 40) -> [HexSearchMatch] {
+        guard !pattern.isEmpty, let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+
+        let totalSize = (try? handle.seekToEnd()) ?? 0
+        guard totalSize >= UInt64(pattern.count) else { return [] }
+        try? handle.seek(toOffset: 0)
+
+        let chunkSize = 512 * 1024
+        let overlap = max(0, pattern.count - 1)
+        var carry = Data()
+        var currentFileOffset: UInt64 = 0
+        var matches: [HexSearchMatch] = []
+
+        while currentFileOffset < totalSize && matches.count < maxMatches {
+            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+            var window = carry
+            window.append(chunk)
+            let windowBaseOffset = currentFileOffset - UInt64(carry.count)
+
+            var searchStart = window.startIndex
+            while searchStart < window.endIndex && matches.count < maxMatches {
+                guard let found = window.range(of: pattern, in: searchStart..<window.endIndex) else { break }
+                let relIdx = found.lowerBound - window.startIndex
+                let absOffset = windowBaseOffset + UInt64(relIdx)
+                let previewEnd = min(found.lowerBound + 12, window.endIndex)
+                let previewHex = window[found.lowerBound..<previewEnd].map { String(format: "%02X", $0) }.joined(separator: " ")
+                matches.append(HexSearchMatch(offset: absOffset, previewHex: previewHex))
+                searchStart = found.lowerBound + 1
+            }
+
+            currentFileOffset += UInt64(chunk.count)
+            if overlap > 0 && window.count >= overlap {
+                carry = Data(window.suffix(overlap))
+            } else {
+                carry = Data()
+            }
+        }
+        return matches
+    }
+
+    static func writePatch(url: URL, at offset: UInt64, bytes: Data) throws {
+        guard !bytes.isEmpty else {
+            throw ZIPArchiveError.ioFailed("Dữ liệu Hex cần vá đang trống.")
+        }
+        let fSize = fileSize(url: url)
+        guard offset + UInt64(bytes.count) <= fSize else {
+            throw ZIPArchiveError.ioFailed("Vị trí offset vượt quá kích thước tệp (\(fSize) byte).")
+        }
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: offset)
+        try handle.write(contentsOf: bytes)
+    }
+
+    static func formatHexRows(data: Data, baseOffset: UInt64, bytesPerRow: Int = 8) -> [String] {
+        guard !data.isEmpty else { return [] }
+        var rows: [String] = []
+        let count = data.count
+        var i = 0
+        while i < count {
+            let end = min(i + bytesPerRow, count)
+            let slice = data[(data.startIndex + i)..<(data.startIndex + end)]
+            let addr = String(format: "%08llX", baseOffset + UInt64(i))
+            var hexPart = slice.map { String(format: "%02X", $0) }.joined(separator: " ")
+            if slice.count < bytesPerRow {
+                hexPart += String(repeating: "   ", count: bytesPerRow - slice.count)
+            }
+            let asciiPart = slice.map { b -> String in
+                (b >= 32 && b <= 126) ? String(UnicodeScalar(b)) : "."
+            }.joined()
+            rows.append("\(addr)  \(hexPart)  |\(asciiPart)|")
+            i += bytesPerRow
+        }
+        return rows
+    }
+}
+
+// MARK: - Minimalist UI: Deep Mach-O Inspector View
+struct MachODeepInspectorView: View {
+    let store: IPAWorkspaceStore
+    let binaryURL: URL
+
+    @State private var report: MachODeepReport?
+    @State private var isLoading = true
+
+    var body: some View {
+        List {
+            if isLoading {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Đang phân tích cấu trúc Mach-O...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let rep = report {
+                Section("Thông tin cốt lõi") {
+                    LabeledContent("Tệp thực thi", value: rep.binaryName)
+                    LabeledContent("Kiến trúc", value: rep.architectures.joined(separator: ", "))
+                    LabeledContent("Định dạng", value: rep.isFatBinary ? "Fat Universal" : "Thin 64-bit")
+                    LabeledContent("ASLR / PIE", value: rep.isPIE ? "Bật (An toàn)" : "Tắt")
+                    if let uuid = rep.uuid {
+                        LabeledContent("LC_UUID", value: uuid)
+                            .font(.caption.monospaced())
+                    }
+                    if let src = rep.sourceVersion {
+                        LabeledContent("Source Version", value: src)
+                    }
+                    if let entry = rep.entryOffset {
+                        LabeledContent("LC_MAIN Offset", value: String(format: "0x%llX", entry))
+                    }
+                    LabeledContent("Load Commands", value: "\(rep.totalLoadCommands) lệnh")
+                    LabeledContent("Khoảng trống Header", value: "\(rep.freeHeaderPaddingBytes) byte")
+                }
+
+                Section("Công cụ phân tích nâng cao") {
+                    NavigationLink {
+                        ObjCSymbolExplorerView(report: rep, store: store)
+                    } label: {
+                        LabeledContent("Lớp & Hàm ObjC", value: "~\(rep.objcClassCountEstimate) lớp")
+                    }
+
+                    NavigationLink {
+                        BinaryIntelView(binaryURL: binaryURL, store: store)
+                    } label: {
+                        LabeledContent("Quét Chuỗi Thông minh", value: "JB • Ads • Keys")
+                    }
+
+                    NavigationLink {
+                        StreamingHexEditorView(fileURL: binaryURL, title: rep.binaryName, store: store)
+                    } label: {
+                        LabeledContent("Trình xem & Vá Hex / ARM64", value: "Mở")
+                    }
+                }
+
+                if let sig = rep.codeSignature {
+                    Section("Chữ ký số Mach-O (LC_CODE_SIGNATURE)") {
+                        if let id = sig.identifier {
+                            LabeledContent("Identifier", value: id)
+                        }
+                        if let team = sig.teamID {
+                            LabeledContent("Team ID", value: team)
+                        }
+                        LabeledContent("Thuật toán Hash", value: sig.hashTypeName)
+                        if let cdh = sig.cdHashHex {
+                            LabeledContent("CDHash", value: String(cdh.prefix(16)) + "…")
+                        }
+                        LabeledContent("Kiểu ký", value: sig.isAdHoc ? "Ad-Hoc" : (sig.isLinkerSigned ? "Linker-Signed" : "Certificate"))
+                        LabeledContent("Hardened Runtime", value: sig.isHardenedRuntime ? "Có" : "Không")
+                        ForEach(sig.blobs) { blob in
+                            HStack {
+                                Text(blob.slotName)
+                                    .font(.caption)
+                                Spacer()
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(blob.length), countStyle: .file))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("Segments & Sections (\(rep.segments.count) seg • \(rep.totalSectionsCount) sec)") {
+                    ForEach(rep.segments) { seg in
+                        DisclosureGroup {
+                            if seg.sections.isEmpty {
+                                Text("Không có section con.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(seg.sections) { sec in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack {
+                                            Text(sec.sectionName)
+                                                .font(.caption.weight(.semibold).monospaced())
+                                            Spacer()
+                                            Text(sec.formattedSize)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text("VM: \(sec.formattedAddress) • FileOff: 0x\(String(sec.fileOffset, radix: 16).uppercased())")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text(seg.name)
+                                    .font(.subheadline.weight(.semibold).monospaced())
+                                Text(seg.protectionString)
+                                    .font(.caption2.monospaced())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                Spacer()
+                                Text(seg.formattedFileSize)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            } else {
+                ContentUnavailableView(
+                    "Không phân tích được Mach-O",
+                    systemImage: "cpu",
+                    description: Text("Tệp thực thi không đúng chuẩn Mach-O 64-bit.")
+                )
+            }
+        }
+        .navigationTitle("Soi sâu Mach-O")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            let url = binaryURL
+            let parsed = await Task.detached(priority: .userInitiated) {
+                MachODeepAnalyzer.analyze(binaryURL: url)
+            }.value
+            report = parsed
+            isLoading = false
+        }
+    }
+}
+
+// MARK: - Minimalist UI: ObjC Class & Method Explorer
+struct ObjCSymbolExplorerView: View {
+    let report: MachODeepReport
+    let store: IPAWorkspaceStore
+
+    @State private var dump: ObjCSymbolDump?
+    @State private var selectedTab = 0
+    @State private var searchText = ""
+    @State private var isLoading = true
+
+    private var filteredItems: [String] {
+        guard let dump else { return [] }
+        let source = selectedTab == 0 ? dump.classNames : dump.methodNames
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return Array(source.prefix(400)) }
+        return Array(source.filter { $0.localizedCaseInsensitiveContains(q) }.prefix(400))
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Picker("Loại biểu tượng", selection: $selectedTab) {
+                    Text("Classes (\(dump?.classNames.count ?? 0))").tag(0)
+                    Text("Methods (\(dump?.methodNames.count ?? 0))").tag(1)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if isLoading {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Đang trích xuất biểu tượng Objective-C...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if filteredItems.isEmpty {
+                ContentUnavailableView(
+                    "Không có kết quả",
+                    systemImage: "magnifyingglass",
+                    description: Text("Ứng dụng viết thuần Swift không lộ ObjC hoặc từ khóa không khớp.")
+                )
+            } else {
+                Section("Hiển thị \(filteredItems.count) kết quả") {
+                    ForEach(filteredItems, id: \.self) { name in
+                        Text(name)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = name
+                                    Haptics.light()
+                                    store.showToast("Đã sao chép \(name)")
+                                } label: {
+                                    Label("Sao chép", systemImage: "doc.on.doc")
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        .navigationTitle("ObjC Symbols")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Tìm tên class / selector (vd: VIP, Premium, Jailbreak)...")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    let text = filteredItems.prefix(200).joined(separator: "\n")
+                    guard !text.isEmpty else { return }
+                    UIPasteboard.general.string = text
+                    Haptics.light()
+                    store.showToast("Đã copy \(min(filteredItems.count, 200)) symbol")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .disabled(filteredItems.isEmpty)
+            }
+        }
+        .task {
+            let rep = report
+            let result = await Task.detached(priority: .userInitiated) {
+                ObjCSymbolDumper.dump(from: rep)
+            }.value
+            dump = result
+            isLoading = false
+        }
+    }
+}
+
+// MARK: - Minimalist UI: Categorized Binary Intelligence View
+struct BinaryIntelView: View {
+    let binaryURL: URL
+    let store: IPAWorkspaceStore
+
+    @State private var findings: [BinaryIntelFinding] = []
+    @State private var selectedCategory: BinaryIntelCategory? = nil
+    @State private var searchText = ""
+    @State private var isScanning = true
+
+    private var displayed: [BinaryIntelFinding] {
+        var list = findings
+        if let cat = selectedCategory {
+            list = list.filter { $0.category == cat }
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            list = list.filter {
+                $0.value.localizedCaseInsensitiveContains(q) || $0.hint.localizedCaseInsensitiveContains(q)
+            }
+        }
+        return list
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        filterChip(title: "Tất cả (\(findings.count))", active: selectedCategory == nil, color: .accentColor) {
+                            selectedCategory = nil
+                        }
+                        ForEach(BinaryIntelCategory.allCases) { cat in
+                            let c = findings.filter { $0.category == cat }.count
+                            filterChip(title: "\(cat.rawValue) (\(c))", active: selectedCategory == cat, color: cat.tintColor) {
+                                selectedCategory = cat
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(height: 34)
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            .listRowBackground(Color.clear)
+
+            if isScanning {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Đang phân loại chuỗi trong Binary...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if displayed.isEmpty {
+                ContentUnavailableView(
+                    "Không có phát hiện nào",
+                    systemImage: "checkmark.shield",
+                    description: Text("Không phát hiện chuỗi khớp bộ lọc hiện tại.")
+                )
+            } else {
+                Section("Phát hiện (\(displayed.count))") {
+                    ForEach(displayed) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: item.category.icon)
+                                    .font(.caption)
+                                    .foregroundStyle(item.category.tintColor)
+                                Text(item.hint)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(item.category.tintColor)
+                            }
+                            Text(item.value)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, 2)
+                        .contextMenu {
+                            Button {
+                                UIPasteboard.general.string = item.value
+                                Haptics.light()
+                                store.showToast("Đã sao chép")
+                            } label: {
+                                Label("Sao chép chuỗi", systemImage: "doc.on.doc")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Quét Binary Thông minh")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Lọc kết quả...")
+        .task {
+            let url = binaryURL
+            let scanned = await Task.detached(priority: .userInitiated) {
+                BinaryIntelScanner.scan(binaryURL: url)
+            }.value
+            findings = scanned
+            isScanning = false
+        }
+    }
+
+    private func filterChip(title: String, active: Bool, color: Color, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? Color.white : Color.primary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(active ? color : Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Minimalist UI: Streaming Paged Hex Viewer & ARM64 Binary Patcher
+struct StreamingHexEditorView: View {
+    let fileURL: URL
+    let title: String
+    let store: IPAWorkspaceStore
+
+    @State private var totalSize: UInt64 = 0
+    @State private var currentOffset: UInt64 = 0
+    @State private var hexRows: [String] = []
+    @State private var jumpOffsetText = ""
+    @State private var searchHexText = ""
+    @State private var searchResults: [HexSearchMatch] = []
+    @State private var isSearching = false
+    @State private var showPatchSheet = false
+
+    private var totalPages: Int {
+        max(1, Int((totalSize + UInt64(StreamingHexEngine.pageSize) - 1) / UInt64(StreamingHexEngine.pageSize)))
+    }
+
+    private var currentPageNumber: Int {
+        Int(currentOffset / UInt64(StreamingHexEngine.pageSize)) + 1
+    }
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    Text("Kích thước: \(ByteCountFormatter.string(fromByteCount: Int64(min(totalSize, UInt64(Int64.max))), countStyle: .file))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("Trang \(currentPageNumber)/\(totalPages)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Nhảy tới Offset (vd: 0x4000)", text: $jumpOffsetText)
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Đi tới") {
+                        jumpToHexOffset()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Tìm chuỗi Hex (vd: C0 03 5F D6)", text: $searchHexText)
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button(isSearching ? "..." : "Tìm") {
+                        runHexSearch()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .disabled(isSearching || searchHexText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        if currentOffset >= UInt64(StreamingHexEngine.pageSize) {
+                            currentOffset -= UInt64(StreamingHexEngine.pageSize)
+                            loadCurrentPage()
+                        }
+                    } label: {
+                        Label("Trang trước", systemImage: "chevron.left")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .disabled(currentOffset == 0)
+
+                    Spacer()
+
+                    Button {
+                        let next = currentOffset + UInt64(StreamingHexEngine.pageSize)
+                        if next < totalSize {
+                            currentOffset = next
+                            loadCurrentPage()
+                        }
+                    } label: {
+                        Label("Trang sau", systemImage: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .disabled(currentOffset + UInt64(StreamingHexEngine.pageSize) >= totalSize)
+                }
+            }
+
+            if !searchResults.isEmpty {
+                Section("Kết quả tìm Hex (\(searchResults.count))") {
+                    ForEach(searchResults) { match in
+                        Button {
+                            currentOffset = match.offset
+                            loadCurrentPage()
+                            Haptics.selection()
+                        } label: {
+                            HStack {
+                                Text(String(format: "0x%llX", match.offset))
+                                    .font(.caption.weight(.bold).monospaced())
+                                    .foregroundStyle(.tint)
+                                Spacer()
+                                Text(match.previewHex)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section(String(format: "Hex Dump tại 0x%llX (4KB)", currentOffset)) {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(hexRows.enumerated()), id: \.offset) { _, row in
+                            Text(row)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        .navigationTitle("Hex: \(title)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Haptics.light()
+                    showPatchSheet = true
+                } label: {
+                    Label("Vá Hex", systemImage: "wrench.and.screwdriver")
+                }
+            }
+        }
+        .sheet(isPresented: $showPatchSheet) {
+            HexPatchSheet(
+                fileURL: fileURL,
+                initialOffset: currentOffset,
+                store: store,
+                onPatched: { patchedOffset in
+                    currentOffset = patchedOffset
+                    loadCurrentPage()
+                }
+            )
+        }
+        .onAppear {
+            totalSize = StreamingHexEngine.fileSize(url: fileURL)
+            loadCurrentPage()
+        }
+    }
+
+    private func loadCurrentPage() {
+        let url = fileURL
+        let off = currentOffset
+        Task {
+            let rows = await Task.detached(priority: .userInitiated) {
+                let pageData = StreamingHexEngine.readPage(url: url, offset: off)
+                return StreamingHexEngine.formatHexRows(data: pageData, baseOffset: off, bytesPerRow: 8)
+            }.value
+            hexRows = rows
+        }
+    }
+
+    private func jumpToHexOffset() {
+        let cleaned = jumpOffsetText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "0x", with: "")
+            .replacingOccurrences(of: "0X", with: "")
+        guard let parsed = UInt64(cleaned, radix: 16), parsed < totalSize else {
+            store.showToast("Offset không hợp lệ hoặc vượt quá kích thước file", isError: true)
+            return
+        }
+        currentOffset = parsed
+        loadCurrentPage()
+        Haptics.light()
+    }
+
+    private func runHexSearch() {
+        guard let pattern = StreamingHexEngine.parseHexString(searchHexText) else {
+            store.showToast("Chuỗi Hex không hợp lệ (số ký tự phải chẵn)", isError: true)
+            return
+        }
+        isSearching = true
+        let url = fileURL
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                StreamingHexEngine.searchHexPattern(url: url, pattern: pattern)
+            }.value
+            searchResults = found
+            isSearching = false
+            Haptics.light()
+            if found.isEmpty {
+                store.showToast("Không tìm thấy mẫu Hex này")
+            }
+        }
+    }
+}
+
+private struct HexPatchSheet: View {
+    let fileURL: URL
+    let initialOffset: UInt64
+    let store: IPAWorkspaceStore
+    let onPatched: (UInt64) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var offsetInput = ""
+    @State private var hexBytesInput = ""
+    @State private var errorMsg: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Vị trí & Dữ liệu Hex ghi đè") {
+                    TextField("Offset Hex (vd: 0x1A2B0)", text: $offsetInput)
+                        .font(.subheadline.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    TextField("Các byte Hex (vd: 20 00 80 D2 C0 03 5F D6)", text: $hexBytesInput, axis: .vertical)
+                        .font(.subheadline.monospaced())
+                        .lineLimit(2...4)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    if let err = errorMsg {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(Color.red)
+                    }
+                }
+
+                Section("Mẫu lệnh ARM64 nhanh") {
+                    ForEach(ARM64PatchPreset.presets) { preset in
+                        Button {
+                            hexBytesInput = preset.hexBytes
+                            Haptics.selection()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(preset.hexBytes) — \(preset.detail)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Vá Hex Binary")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Ghi vá") {
+                        applyPatch()
+                    }
+                }
+            }
+            .onAppear {
+                offsetInput = String(format: "0x%llX", initialOffset)
+            }
+        }
+    }
+
+    private func applyPatch() {
+        let cleanedOff = offsetInput
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "0x", with: "")
+            .replacingOccurrences(of: "0X", with: "")
+        guard let off = UInt64(cleanedOff, radix: 16) else {
+            errorMsg = "Offset Hex không hợp lệ."
+            return
+        }
+        guard let patchData = StreamingHexEngine.parseHexString(hexBytesInput) else {
+            errorMsg = "Chuỗi byte Hex không hợp lệ."
+            return
+        }
+
+        let target = fileURL
+        let backupDir = store.undoBackupDir
+        let label = String(format: "Vá Hex %@ @ 0x%llX", fileURL.lastPathComponent, off)
+
+        Task {
+            do {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: label, for: [target], rootBackupDir: backupDir)
+                    try StreamingHexEngine.writePatch(url: target, at: off, bytes: patchData)
+                    return s
+                }.value
+                store.pushUndoStep(step)
+                store.changeLog.insert("✓ \(label) (\(patchData.count) byte)", at: 0)
+                store.refreshWorkspace()
+                Haptics.success()
+                store.showToast("Đã vá \(patchData.count) byte thành công")
+                onPatched(off)
+                dismiss()
+            } catch {
+                errorMsg = error.localizedDescription
+                Haptics.error()
+            }
+        }
+    }
+}
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE D: PRIVACY & SECURITY AUDIT ENGINE,
+// VISUAL PLIST TREE EDITOR, CUSTOM ENTITLEMENTS EDITOR & X.509 CERT MATCHER
+// ============================================================================
+
+// MARK: - X.509 Certificate <-> MobileProvision Cross-Matcher
+struct CertMatchReport: Sendable {
+    let p12SHA1: String
+    let p12SHA256: String
+    let p12Subject: String
+    let provisionCertCount: Int
+    let isMatched: Bool
+    let isExpired: Bool
+    let teamID: String
+    let appIdentifier: String
+    let summaryText: String
+}
+
+enum CertificateCrossMatcher {
+    static func sha1Hex(_ data: Data) -> String {
+        Insecure.SHA1.hash(data: data).map { String(format: "%02X", $0) }.joined()
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02X", $0) }.joined()
+    }
+
+    static func extractLeafCertificateDER(p12Data: Data, password: String) throws -> (der: Data, subject: String) {
+        let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPwd.isEmpty else { throw CertificateError.emptyPassword }
+        let options: [String: Any] = [kSecImportExportPassphrase as String: cleanPwd]
+        var rawItems: CFArray?
+        let status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &rawItems)
+        if status == errSecAuthFailed { throw CertificateError.invalidP12Password }
+        guard status == errSecSuccess else { throw CertificateError.corruptedP12(status: status) }
+        guard let items = rawItems as? [[String: Any]] else { throw CertificateError.missingIdentityInP12 }
+
+        for item in items {
+            if let rawIdentity = item[kSecImportItemIdentity as String],
+               CFGetTypeID(rawIdentity as CFTypeRef) == SecIdentityGetTypeID() {
+                let identity = rawIdentity as! SecIdentity
+                var certRef: SecCertificate?
+                if SecIdentityCopyCertificate(identity, &certRef) == errSecSuccess, let cert = certRef {
+                    let der = SecCertificateCopyData(cert) as Data
+                    let subj = (SecCertificateCopySubjectSummary(cert) as String?) ?? "iOS Certificate"
+                    return (der, subj)
+                }
+            }
+        }
+        throw CertificateError.missingIdentityInP12
+    }
+
+    static func extractDeveloperCertificates(from provisionData: Data) -> [Data] {
+        guard let start = provisionData.range(of: Data("<plist".utf8)),
+              let end = provisionData.range(of: Data("</plist>".utf8), in: start.lowerBound..<provisionData.endIndex) else {
+            return []
+        }
+        let xmlData = provisionData.subdata(in: start.lowerBound..<end.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any],
+              let certs = plist["DeveloperCertificates"] as? [Data] else {
+            return []
+        }
+        return certs
+    }
+
+    static func extractProvisionEntitlementsXML(from provisionData: Data) -> String? {
+        guard let start = provisionData.range(of: Data("<plist".utf8)),
+              let end = provisionData.range(of: Data("</plist>".utf8), in: start.lowerBound..<provisionData.endIndex) else {
+            return nil
+        }
+        let xmlData = provisionData.subdata(in: start.lowerBound..<end.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any],
+              let ent = plist["Entitlements"] as? [String: Any],
+              let entData = try? PropertyListSerialization.data(fromPropertyList: ent, format: .xml, options: 0),
+              let xml = String(data: entData, encoding: .utf8) else {
+            return nil
+        }
+        return xml
+    }
+
+    static func verifyMatch(for profile: CertificateProfile) -> CertMatchReport? {
+        let p12URL = CertificateValidator.storedP12URL(for: profile)
+        let provURL = CertificateValidator.storedProvisionURL(for: profile)
+        guard let pwd = KeychainStore.read(account: profile.keychainPasswordAccount),
+              let p12Data = try? Data(contentsOf: p12URL),
+              let provData = try? Data(contentsOf: provURL),
+              let leaf = try? extractLeafCertificateDER(p12Data: p12Data, password: pwd) else {
+            return nil
+        }
+
+        let devCerts = extractDeveloperCertificates(from: provData)
+        let leafSHA1 = sha1Hex(leaf.der)
+        let leafSHA256 = sha256Hex(leaf.der)
+        let matched = devCerts.contains(where: { sha256Hex($0) == leafSHA256 || $0 == leaf.der })
+
+        let summary: String
+        if profile.isExpired {
+            summary = "Hồ sơ .mobileprovision đã hết hạn."
+        } else if matched {
+            summary = "Khớp chính xác 100%: Chứng chỉ .p12 có mặt trong DeveloperCertificates của .mobileprovision."
+        } else {
+            summary = "Cảnh báo lệch cặp: Tệp .p12 KHÔNG nằm trong danh sách DeveloperCertificates của .mobileprovision. Ký sẽ thất bại hoặc crash khi mở."
+        }
+
+        return CertMatchReport(
+            p12SHA1: leafSHA1,
+            p12SHA256: leafSHA256,
+            p12Subject: leaf.subject,
+            provisionCertCount: devCerts.count,
+            isMatched: matched,
+            isExpired: profile.isExpired,
+            teamID: profile.provision.teamIdentifier,
+            appIdentifier: profile.provision.applicationIdentifier,
+            summaryText: summary
+        )
+    }
+}
+
+// MARK: - IPA Privacy & Security Audit Engine
+enum AuditSeverity: String, Sendable {
+    case pass = "Đạt"
+    case info = "Thông tin"
+    case warning = "Cảnh báo"
+    case critical = "Nghiêm trọng"
+
+    var color: Color {
+        switch self {
+        case .pass: return Color.green
+        case .info: return Color.blue
+        case .warning: return Color.orange
+        case .critical: return Color.red
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .pass: return "checkmark.circle.fill"
+        case .info: return "info.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .critical: return "xmark.octagon.fill"
+        }
+    }
+}
+
+struct IPAAuditFinding: Identifiable, Hashable, Sendable {
+    let id: String
+    let category: String
+    let title: String
+    let detail: String
+    let severity: AuditSeverity
+}
+
+struct IPAAuditReport: Sendable {
+    let score: Int
+    let permissions: [IPAAuditFinding]
+    let security: [IPAAuditFinding]
+    let sdks: [IPAAuditFinding]
+    let backgroundModes: [String]
+    let querySchemes: [String]
+
+    var markdownSummary: String {
+        var lines: [String] = ["# Báo cáo Kiểm toán IPA (Điểm sẵn sàng: \(score)/100)\n"]
+        lines.append("## Bảo mật & Sideload")
+        for item in security {
+            lines.append("- [\(item.severity.rawValue)] **\(item.title)**: \(item.detail)")
+        }
+        lines.append("\n## Quyền riêng tư (\(permissions.count))")
+        for item in permissions {
+            lines.append("- **\(item.title)**: \(item.detail)")
+        }
+        if !sdks.isEmpty {
+            lines.append("\n## SDK & Frameworks phát hiện (\(sdks.count))")
+            for item in sdks {
+                lines.append("- [\(item.severity.rawValue)] **\(item.title)**: \(item.detail)")
+            }
+        }
+        if !backgroundModes.isEmpty {
+            lines.append("\n## Chế độ chạy nền (UIBackgroundModes)")
+            lines.append(backgroundModes.joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum IPASecurityAuditor {
+    private static let permissionLabels: [String: String] = [
+        "NSCameraUsageDescription": "Camera",
+        "NSMicrophoneUsageDescription": "Micro",
+        "NSPhotoLibraryUsageDescription": "Thư viện Ảnh",
+        "NSPhotoLibraryAddUsageDescription": "Lưu Ảnh vào Thư viện",
+        "NSLocationWhenInUseUsageDescription": "Vị trí khi dùng app",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Vị trí luôn bật",
+        "NSLocationAlwaysUsageDescription": "Vị trí chạy nền",
+        "NSContactsUsageDescription": "Danh bạ",
+        "NSCalendarsUsageDescription": "Lịch",
+        "NSRemindersUsageDescription": "Lời nhắc",
+        "NSBluetoothAlwaysUsageDescription": "Bluetooth",
+        "NSBluetoothPeripheralUsageDescription": "Bluetooth ngoại vi",
+        "NSFaceIDUsageDescription": "Face ID",
+        "NSLocalNetworkUsageDescription": "Mạng cục bộ (LAN)",
+        "NSUserTrackingUsageDescription": "Theo dõi quảng cáo (ATT)",
+        "NSSpeechRecognitionUsageDescription": "Nhận diện giọng nói",
+        "NSMotionUsageDescription": "Cảm biến chuyển động",
+        "NSHealthShareUsageDescription": "Đọc dữ liệu Sức khỏe",
+        "NSHealthUpdateUsageDescription": "Ghi dữ liệu Sức khỏe",
+        "NFCReaderUsageDescription": "Đọc thẻ NFC"
+    ]
+
+    private static let knownSDKSignatures: [(keyword: String, name: String, note: String, severity: AuditSeverity)] = [
+        ("googlemobileads", "Google AdMob", "SDK hiển thị quảng cáo Google.", .warning),
+        ("applovinsdk", "AppLovin Ads", "SDK quảng cáo AppLovin.", .warning),
+        ("fbcorekit", "Facebook SDK", "SDK đăng nhập / theo dõi Facebook.", .warning),
+        ("appsflyer", "AppsFlyer", "SDK đo lường & theo dõi người dùng.", .warning),
+        ("firebase", "Firebase SDK", "Dịch vụ Google Firebase (Analytics / Crashlytics).", .info),
+        ("sentry", "Sentry SDK", "Thu thập báo cáo lỗi crash.", .info),
+        ("unityframework", "Unity Engine", "Game / ứng dụng xây dựng bằng Unity.", .info),
+        ("flutter", "Flutter Engine", "Ứng dụng đa nền tảng Flutter (Dart).", .info),
+        ("cydiasubstrate", "CydiaSubstrate", "Khung hỗ trợ tiêm Tweak iOS.", .info),
+        ("ellekit", "ElleKit", "Khung hỗ trợ tiêm Tweak hiện đại.", .info),
+        ("libhooker", "libhooker", "Khung hook hàm cho Tweak.", .info)
+    ]
+
+    static func audit(summary: IPAWorkspaceSummary) -> IPAAuditReport {
+        let plist = PlistHelper.readDict(url: summary.infoPlistURL) ?? [:]
+        var score = 100
+        var security: [IPAAuditFinding] = []
+        var permissions: [IPAAuditFinding] = []
+        var sdks: [IPAAuditFinding] = []
+
+        // 1. FairPlay Encryption
+        if summary.machO?.isEncrypted == true {
+            score -= 40
+            security.append(IPAAuditFinding(
+                id: "sec_fairplay",
+                category: "Binary",
+                title: "Binary vẫn bị mã hóa FairPlay (cryptid = \(summary.machO?.cryptID ?? 1))",
+                detail: "Không thể chạy sau khi ký lại bằng chứng chỉ cá nhân; cần file IPA đã giải mã.",
+                severity: .critical
+            ))
+        } else {
+            security.append(IPAAuditFinding(
+                id: "sec_fairplay_ok",
+                category: "Binary",
+                title: "Binary đã giải mã hoàn toàn",
+                detail: "Sẵn sàng để vá, tiêm Tweak và ký lại bằng chứng chỉ .p12.",
+                severity: .pass
+            ))
+        }
+
+        // 2. App Transport Security (ATS)
+        if let ats = plist["NSAppTransportSecurity"] as? [String: Any],
+           (ats["NSAllowsArbitraryLoads"] as? Bool) == true {
+            score -= 10
+            security.append(IPAAuditFinding(
+                id: "sec_ats",
+                category: "Mạng",
+                title: "Bật NSAllowsArbitraryLoads (Cho phép HTTP không mã hóa)",
+                detail: "Ứng dụng có thể gửi dữ liệu qua HTTP thường thay vì HTTPS.",
+                severity: .warning
+            ))
+        } else {
+            security.append(IPAAuditFinding(
+                id: "sec_ats_ok",
+                category: "Mạng",
+                title: "Chính sách ATS chuẩn HTTPS",
+                detail: "Không mở lỏng toàn bộ kết nối HTTP.",
+                severity: .pass
+            ))
+        }
+
+        // 3. PlugIns & Watch extensions
+        if summary.hasPlugIns {
+            score -= 12
+            security.append(IPAAuditFinding(
+                id: "sec_plugins",
+                category: "Sideload",
+                title: "Chứa \(summary.pluginNames.count) App Extensions (PlugIns)",
+                detail: "Tài khoản Free Apple ID có thể bị lỗi giới hạn App ID nếu giữ lại các extension phụ.",
+                severity: .warning
+            ))
+        }
+
+        if summary.hasSupportedDevicesLimit {
+            score -= 8
+            security.append(IPAAuditFinding(
+                id: "sec_devices",
+                category: "Tương thích",
+                title: "Có giới hạn UISupportedDevices",
+                detail: "Một số đời iPhone/iPad sẽ bị từ chối cài nếu không gỡ key này.",
+                severity: .warning
+            ))
+        }
+
+        // 4. Privacy Usage Descriptions
+        for (key, friendlyName) in permissionLabels.sorted(by: { $0.value < $1.value }) {
+            if let desc = plist[key] as? String, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let sev: AuditSeverity = (key == "NSUserTrackingUsageDescription" || key == "NSLocationAlwaysUsageDescription") ? .warning : .info
+                permissions.append(IPAAuditFinding(
+                    id: "perm_\(key)",
+                    category: "Quyền",
+                    title: friendlyName,
+                    detail: "\(key): \(desc)",
+                    severity: sev
+                ))
+            }
+        }
+
+        // 5. SDK / Framework detection
+        let combinedTargets = (summary.frameworkNames + (summary.machO?.linkedDylibs ?? []))
+            .map { $0.lowercased() }
+        var detectedSDKNames: Set<String> = []
+        for sig in knownSDKSignatures {
+            if combinedTargets.contains(where: { $0.contains(sig.keyword) }) && !detectedSDKNames.contains(sig.name) {
+                detectedSDKNames.insert(sig.name)
+                if sig.severity == .warning { score -= 5 }
+                sdks.append(IPAAuditFinding(
+                    id: "sdk_\(sig.keyword)",
+                    category: "SDK",
+                    title: sig.name,
+                    detail: sig.note,
+                    severity: sig.severity
+                ))
+            }
+        }
+
+        let bgModes = (plist["UIBackgroundModes"] as? [String]) ?? []
+        let querySchemes = (plist["LSApplicationQueriesSchemes"] as? [String]) ?? []
+
+        return IPAAuditReport(
+            score: max(0, min(100, score)),
+            permissions: permissions,
+            security: security,
+            sdks: sdks,
+            backgroundModes: bgModes,
+            querySchemes: querySchemes
+        )
+    }
+}
+
+// MARK: - Visual Plist Tree Value Model & Recursive Editor
+enum PlistValueKind: String, CaseIterable, Identifiable, Sendable {
+    case string = "String"
+    case bool = "Boolean"
+    case integer = "Integer"
+    case double = "Real"
+    case array = "Array"
+    case dictionary = "Dictionary"
+
+    var id: String { rawValue }
+}
+
+enum PlistNodeValue: Equatable, Sendable {
+    case string(String)
+    case bool(Bool)
+    case integer(Int)
+    case double(Double)
+    case date(Date)
+    case data(Data)
+    case array([PlistNodeValue])
+    case dictionary([String: PlistNodeValue])
+
+    var typeBadge: String {
+        switch self {
+        case .string: return "STR"
+        case .bool: return "BOOL"
+        case .integer: return "INT"
+        case .double: return "NUM"
+        case .date: return "DATE"
+        case .data: return "DATA"
+        case .array(let arr): return "ARR[\(arr.count)]"
+        case .dictionary(let d): return "DICT{\(d.count)}"
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .string: return Color.green
+        case .bool: return Color.orange
+        case .integer, .double: return Color.blue
+        case .date, .data: return Color.secondary
+        case .array: return Color.purple
+        case .dictionary: return Color.indigo
+        }
+    }
+
+    var previewText: String {
+        switch self {
+        case .string(let s): return s
+        case .bool(let b): return b ? "true" : "false"
+        case .integer(let i): return "\(i)"
+        case .double(let d): return "\(d)"
+        case .date(let dt): return dt.formatted(date: .abbreviated, time: .shortened)
+        case .data(let d): return "\(d.count) byte"
+        case .array(let arr): return "\(arr.count) phần tử"
+        case .dictionary(let dict): return "\(dict.count) khóa"
+        }
+    }
+
+    static func fromFoundation(_ obj: Any) -> PlistNodeValue {
+        if let b = obj as? Bool {
+            // Phân biệt NSNumber bool vs int trong Foundation
+            if let num = obj as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(b)
+            }
+        }
+        if let num = obj as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(num.boolValue)
+            }
+            let d = num.doubleValue
+            if floor(d) == d && d >= Double(Int.min) && d <= Double(Int.max) {
+                return .integer(num.intValue)
+            }
+            return .double(d)
+        }
+        if let s = obj as? String { return .string(s) }
+        if let dt = obj as? Date { return .date(dt) }
+        if let data = obj as? Data { return .data(data) }
+        if let arr = obj as? [Any] { return .array(arr.map { fromFoundation($0) }) }
+        if let dict = obj as? [String: Any] {
+            var out: [String: PlistNodeValue] = [:]
+            for (k, v) in dict { out[k] = fromFoundation(v) }
+            return .dictionary(out)
+        }
+        return .string("\(obj)")
+    }
+
+    func toFoundation() -> Any {
+        switch self {
+        case .string(let s): return s
+        case .bool(let b): return b
+        case .integer(let i): return i
+        case .double(let d): return d
+        case .date(let dt): return dt
+        case .data(let d): return d
+        case .array(let arr): return arr.map { $0.toFoundation() }
+        case .dictionary(let dict):
+            var out: [String: Any] = [:]
+            for (k, v) in dict { out[k] = v.toFoundation() }
+            return out
+        }
+    }
+}
+
+struct VisualPlistTreeEditorView: View {
+    let plistURL: URL
+    let store: IPAWorkspaceStore
+
+    @State private var rootValue: PlistNodeValue = .dictionary([:])
+    @State private var isLoading = true
+    @State private var loadError: String?
+    @State private var hasChanges = false
+
+    var body: some View {
+        Group {
+            if isLoading {
+                ProgressView("Đang nạp cây Plist...")
+            } else if let err = loadError {
+                ContentUnavailableView(
+                    "Không đọc được Plist",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text(err)
+                )
+            } else {
+                PlistNodeListEditor(
+                    title: plistURL.lastPathComponent,
+                    node: $rootValue,
+                    onMutated: { hasChanges = true }
+                )
+            }
+        }
+        .navigationTitle("Cây Plist: \(plistURL.lastPathComponent)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Lưu") {
+                    saveTree()
+                }
+                .disabled(!hasChanges)
+            }
+        }
+        .task {
+            let url = plistURL
+            let result: Result<PlistNodeValue, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let data = try Data(contentsOf: url)
+                    let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+                    return .success(PlistNodeValue.fromFoundation(obj))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            switch result {
+            case .success(let val):
+                rootValue = val
+                loadError = nil
+            case .failure(let err):
+                loadError = err.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+
+    private func saveTree() {
+        let target = plistURL
+        let foundationObj = rootValue.toFoundation()
+        let backupDir = store.undoBackupDir
+        let label = "Sửa cây Plist \(plistURL.lastPathComponent)"
+
+        Task {
+            do {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: label, for: [target], rootBackupDir: backupDir)
+                    let xmlData = try PropertyListSerialization.data(fromPropertyList: foundationObj, format: .xml, options: 0)
+                    try xmlData.write(to: target, options: .atomic)
+                    return s
+                }.value
+                store.pushUndoStep(step)
+                hasChanges = false
+                store.changeLog.insert("✓ \(label)", at: 0)
+                store.refreshWorkspace()
+                Haptics.success()
+                store.showToast("Đã lưu \(plistURL.lastPathComponent)")
+            } catch {
+                Haptics.error()
+                store.alertMessage = "Lỗi lưu Plist: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct PlistNodeListEditor: View {
+    let title: String
+    @Binding var node: PlistNodeValue
+    let onMutated: () -> Void
+
+    @State private var searchText = ""
+    @State private var showAddSheet = false
+    @State private var editingKey: String?
+    @State private var editingArrayIndex: Int?
+    @State private var scalarText = ""
+
+    var body: some View {
+        List {
+            switch node {
+            case .dictionary(let dict):
+                let keys = dict.keys
+                    .filter { searchText.isEmpty || $0.localizedCaseInsensitiveContains(searchText) }
+                    .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+
+                if keys.isEmpty {
+                    Text(searchText.isEmpty ? "Dictionary trống." : "Không tìm thấy key khớp.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(keys, id: \.self) { key in
+                        if let val = dict[key] {
+                            dictionaryRow(key: key, value: val)
+                        }
+                    }
+                    .onDelete { offsets in
+                        if case .dictionary(var mutable) = node {
+                            for idx in offsets {
+                                mutable.removeValue(forKey: keys[idx])
+                            }
+                            node = .dictionary(mutable)
+                            onMutated()
+                            Haptics.light()
+                        }
+                    }
+                }
+
+            case .array(let arr):
+                if arr.isEmpty {
+                    Text("Array trống.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(arr.enumerated()), id: \.offset) { idx, val in
+                        arrayRow(index: idx, value: val)
+                    }
+                    .onDelete { offsets in
+                        if case .array(var mutable) = node {
+                            mutable.remove(atOffsets: offsets)
+                            node = .array(mutable)
+                            onMutated()
+                            Haptics.light()
+                        }
+                    }
+                }
+
+            default:
+                Text(node.previewText)
+                    .font(.caption.monospaced())
+            }
+        }
+        .searchable(text: $searchText, prompt: "Tìm key trong \(title)...")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Haptics.light()
+                    showAddSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+            }
+        }
+        .sheet(isPresented: $showAddSheet) {
+            PlistAddEntrySheet(
+                isDictionary: {
+                    if case .dictionary = node { return true }
+                    return false
+                }(),
+                onAdd: { newKey, newValue in
+                    if case .dictionary(var dict) = node {
+                        dict[newKey] = newValue
+                        node = .dictionary(dict)
+                        onMutated()
+                    } else if case .array(var arr) = node {
+                        arr.append(newValue)
+                        node = .array(arr)
+                        onMutated()
+                    }
+                    Haptics.light()
+                }
+            )
+        }
+        .alert("Sửa giá trị \(editingKey ?? "#\(editingArrayIndex ?? 0)")", isPresented: Binding(
+            get: { editingKey != nil || editingArrayIndex != nil },
+            set: { if !$0 { editingKey = nil; editingArrayIndex = nil } }
+        )) {
+            TextField("Giá trị mới", text: $scalarText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Cập nhật") {
+                commitScalarEdit()
+            }
+            Button("Hủy", role: .cancel) {
+                editingKey = nil
+                editingArrayIndex = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dictionaryRow(key: String, value: PlistNodeValue) -> some View {
+        switch value {
+        case .dictionary, .array:
+            NavigationLink {
+                PlistNodeListEditor(
+                    title: key,
+                    node: Binding(
+                        get: {
+                            if case .dictionary(let d) = node, let v = d[key] { return v }
+                            return value
+                        },
+                        set: { updated in
+                            if case .dictionary(var d) = node {
+                                d[key] = updated
+                                node = .dictionary(d)
+                                onMutated()
+                            }
+                        }
+                    ),
+                    onMutated: onMutated
+                )
+                .navigationTitle(key)
+            } label: {
+                rowContent(title: key, value: value)
+            }
+
+        case .bool(let b):
+            Toggle(isOn: Binding(
+                get: { b },
+                set: { newVal in
+                    if case .dictionary(var d) = node {
+                        d[key] = .bool(newVal)
+                        node = .dictionary(d)
+                        onMutated()
+                        Haptics.selection()
+                    }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(key).font(.caption.weight(.semibold).monospaced())
+                    Text("BOOL").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.orange)
+                }
+            }
+
+        default:
+            Button {
+                editingKey = key
+                editingArrayIndex = nil
+                scalarText = value.previewText
+            } label: {
+                rowContent(title: key, value: value)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private func arrayRow(index: Int, value: PlistNodeValue) -> some View {
+        switch value {
+        case .dictionary, .array:
+            NavigationLink {
+                PlistNodeListEditor(
+                    title: "Item \(index)",
+                    node: Binding(
+                        get: {
+                            if case .array(let a) = node, index < a.count { return a[index] }
+                            return value
+                        },
+                        set: { updated in
+                            if case .array(var a) = node, index < a.count {
+                                a[index] = updated
+                                node = .array(a)
+                                onMutated()
+                            }
+                        }
+                    ),
+                    onMutated: onMutated
+                )
+                .navigationTitle("Item \(index)")
+            } label: {
+                rowContent(title: "[\(index)]", value: value)
+            }
+
+        case .bool(let b):
+            Toggle(isOn: Binding(
+                get: { b },
+                set: { newVal in
+                    if case .array(var a) = node, index < a.count {
+                        a[index] = .bool(newVal)
+                        node = .array(a)
+                        onMutated()
+                        Haptics.selection()
+                    }
+                }
+            )) {
+                Text("[\(index)]").font(.caption.weight(.semibold).monospaced())
+            }
+
+        default:
+            Button {
+                editingArrayIndex = index
+                editingKey = nil
+                scalarText = value.previewText
+            } label: {
+                rowContent(title: "[\(index)]", value: value)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func rowContent(title: String, value: PlistNodeValue) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.semibold).monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(value.previewText)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            Text(value.typeBadge)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(value.badgeColor.opacity(0.16), in: Capsule())
+                .foregroundStyle(value.badgeColor)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func commitScalarEdit() {
+        if let key = editingKey, case .dictionary(var dict) = node, let existing = dict[key] {
+            dict[key] = convertScalar(scalarText, preserving: existing)
+            node = .dictionary(dict)
+            onMutated()
+            Haptics.light()
+        } else if let idx = editingArrayIndex, case .array(var arr) = node, idx < arr.count {
+            arr[idx] = convertScalar(scalarText, preserving: arr[idx])
+            node = .array(arr)
+            onMutated()
+            Haptics.light()
+        }
+        editingKey = nil
+        editingArrayIndex = nil
+    }
+
+    private func convertScalar(_ raw: String, preserving original: PlistNodeValue) -> PlistNodeValue {
+        switch original {
+        case .integer:
+            if let i = Int(raw.trimmingCharacters(in: .whitespaces)) { return .integer(i) }
+            return .string(raw)
+        case .double:
+            if let d = Double(raw.trimmingCharacters(in: .whitespaces)) { return .double(d) }
+            return .string(raw)
+        case .bool:
+            return .bool(["true", "1", "yes"].contains(raw.trimmingCharacters(in: .whitespaces).lowercased()))
+        default:
+            return .string(raw)
+        }
+    }
+}
+
+private struct PlistAddEntrySheet: View {
+    let isDictionary: Bool
+    let onAdd: (String, PlistNodeValue) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var keyName = ""
+    @State private var kind: PlistValueKind = .string
+    @State private var valueText = ""
+    @State private var boolValue = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if isDictionary {
+                    Section("Tên khóa (Key)") {
+                        TextField("vd: UIFileSharingEnabled", text: $keyName)
+                            .font(.subheadline.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+
+                Section("Kiểu dữ liệu & Giá trị") {
+                    Picker("Kiểu", selection: $kind) {
+                        ForEach(PlistValueKind.allCases) { k in
+                            Text(k.rawValue).tag(k)
+                        }
+                    }
+
+                    switch kind {
+                    case .bool:
+                        Toggle("Giá trị Boolean", isOn: $boolValue)
+                    case .string, .integer, .double:
+                        TextField("Nhập giá trị...", text: $valueText)
+                            .font(.subheadline.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    case .array:
+                        Text("Sẽ tạo mảng rỗng [] — bấm vào để thêm phần tử con.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    case .dictionary:
+                        Text("Sẽ tạo Dictionary rỗng {} — bấm vào để thêm khóa con.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle(isDictionary ? "Thêm Key Plist" : "Thêm phần tử Array")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Thêm") {
+                        let built: PlistNodeValue
+                        switch kind {
+                        case .string: built = .string(valueText)
+                        case .bool: built = .bool(boolValue)
+                        case .integer: built = .integer(Int(valueText.trimmingCharacters(in: .whitespaces)) ?? 0)
+                        case .double: built = .double(Double(valueText.trimmingCharacters(in: .whitespaces)) ?? 0)
+                        case .array: built = .array([])
+                        case .dictionary: built = .dictionary([:])
+                        }
+                        onAdd(keyName.trimmingCharacters(in: .whitespacesAndNewlines), built)
+                        dismiss()
+                    }
+                    .disabled(isDictionary && keyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Minimalist UI: Privacy & Security Audit View
+struct IPASecurityAuditView: View {
+    let store: IPAWorkspaceStore
+    @State private var report: IPAAuditReport?
+
+    var body: some View {
+        List {
+            if let rep = report {
+                Section {
+                    HStack(spacing: 16) {
+                        ZStack {
+                            Circle()
+                                .stroke(scoreColor(rep.score).opacity(0.2), lineWidth: 6)
+                                .frame(width: 58, height: 58)
+                            Circle()
+                                .trim(from: 0, to: Double(rep.score) / 100.0)
+                                .stroke(scoreColor(rep.score), style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 58, height: 58)
+                            Text("\(rep.score)")
+                                .font(.headline.bold().monospacedDigit())
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Điểm sẵn sàng Sideload & Bảo mật")
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(rep.permissions.count) quyền • \(rep.sdks.count) SDK phát hiện • \(rep.backgroundModes.count) chế độ nền")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Bảo mật & Sideload (\(rep.security.count))") {
+                    ForEach(rep.security) { item in
+                        auditRow(item)
+                    }
+                }
+
+                Section("Quyền riêng tư Info.plist (\(rep.permissions.count))") {
+                    if rep.permissions.isEmpty {
+                        Text("Không khai báo quyền riêng tư nhạy cảm nào.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(rep.permissions) { item in
+                            auditRow(item)
+                        }
+                    }
+                }
+
+                if !rep.sdks.isEmpty {
+                    Section("SDK & Thư viện bên thứ 3 (\(rep.sdks.count))") {
+                        ForEach(rep.sdks) { item in
+                            auditRow(item)
+                        }
+                    }
+                }
+
+                if !rep.backgroundModes.isEmpty {
+                    Section("Chế độ chạy nền (UIBackgroundModes)") {
+                        Text(rep.backgroundModes.joined(separator: ", "))
+                            .font(.caption.monospaced())
+                    }
+                }
+
+                if !rep.querySchemes.isEmpty {
+                    Section("URL Schemes truy vấn (\(rep.querySchemes.count))") {
+                        Text(rep.querySchemes.joined(separator: ", "))
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            } else {
+                ProgressView("Đang kiểm toán IPA...")
+            }
+        }
+        .navigationTitle("Kiểm toán Bảo mật")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let rep = report {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        UIPasteboard.general.string = rep.markdownSummary
+                        Haptics.light()
+                        store.showToast("Đã sao chép báo cáo kiểm toán")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                }
+            }
+        }
+        .task {
+            guard let sum = store.summary else { return }
+            let computed = await Task.detached(priority: .userInitiated) {
+                IPASecurityAuditor.audit(summary: sum)
+            }.value
+            report = computed
+        }
+    }
+
+    private func scoreColor(_ score: Int) -> Color {
+        if score >= 80 { return Color.green }
+        if score >= 55 { return Color.orange }
+        return Color.red
+    }
+
+    private func auditRow(_ item: IPAAuditFinding) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: item.severity.icon)
+                .foregroundStyle(item.severity.color)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.subheadline.weight(.medium))
+                Text(item.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Custom Entitlements Editor & Certificate Cross-Match Sheet
+struct CustomEntitlementsEditorView: View {
+    let store: IPAWorkspaceStore
+    let certs: CertificateStore
+
+    @State private var xmlText = ""
+    @State private var useCustom = false
+    @State private var validationError: String?
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Áp dụng Entitlements tùy chỉnh khi ký Zsign", isOn: $useCustom)
+                    .onChange(of: useCustom) { _, newVal in
+                        store.setUseCustomEntitlements(newVal)
+                    }
+
+                HStack(spacing: 8) {
+                    Button("Lấy từ Binary") {
+                        if let binXML = store.summary?.machO?.entitlementsXML {
+                            xmlText = binXML
+                            validationError = nil
+                            Haptics.light()
+                        } else {
+                            store.showToast("Binary không có Entitlements nhúng", isError: true)
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+
+                    Button("Lấy từ Profile") {
+                        if let active = certs.activeCertificate,
+                           let data = try? Data(contentsOf: CertificateValidator.storedProvisionURL(for: active)),
+                           let provXML = CertificateCrossMatcher.extractProvisionEntitlementsXML(from: data) {
+                            xmlText = provXML
+                            validationError = nil
+                            Haptics.light()
+                        } else {
+                            store.showToast("Chưa có hồ sơ .mobileprovision hợp lệ", isError: true)
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("Entitlements khi ký lại ứng dụng")
+            } footer: {
+                Text("Khi bật, file XML bên dưới sẽ được truyền trực tiếp vào tham số entitlementsPath của Zsign khi ký trên máy.")
+            }
+
+            if let err = validationError {
+                Section {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.red)
+                }
+            }
+
+            Section("Nội dung XML Entitlements") {
+                TextEditor(text: $xmlText)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(minHeight: 280)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+        }
+        .navigationTitle("Entitlements Tùy chỉnh")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Lưu") {
+                    saveEntitlements()
+                }
+            }
+        }
+        .onAppear {
+            useCustom = store.useCustomEntitlementsOnSign
+            xmlText = store.loadCustomEntitlementsXML()
+        }
+    }
+
+    private func saveEntitlements() {
+        let trimmed = xmlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            store.clearCustomEntitlementsXML()
+            useCustom = false
+            store.setUseCustomEntitlements(false)
+            validationError = nil
+            store.showToast("Đã xóa Entitlements tùy chỉnh")
+            return
+        }
+        do {
+            let data = Data(trimmed.utf8)
+            _ = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+            try store.saveCustomEntitlementsXML(trimmed)
+            validationError = nil
+            Haptics.success()
+            store.showToast("Đã lưu Entitlements tùy chỉnh")
+        } catch {
+            validationError = "XML Plist không hợp lệ: \(error.localizedDescription)"
+            Haptics.error()
+        }
+    }
+}
+
+struct CertCrossMatchDetailView: View {
+    let profile: CertificateProfile
+    @State private var report: CertMatchReport?
+    @State private var isLoading = true
+
+    var body: some View {
+        List {
+            if isLoading {
+                ProgressView("Đang đối chiếu dấu vân tay X.509...")
+            } else if let rep = report {
+                Section("Kết quả đối chiếu .p12 ↔ .mobileprovision") {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: (rep.isMatched && !rep.isExpired) ? "checkmark.seal.fill" : "xmark.octagon.fill")
+                            .font(.title2)
+                            .foregroundStyle((rep.isMatched && !rep.isExpired) ? Color.green : Color.red)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text((rep.isMatched && !rep.isExpired) ? "Cặp chứng chỉ khớp hợp lệ" : "Phát hiện lỗi khớp chứng chỉ")
+                                .font(.subheadline.weight(.semibold))
+                            Text(rep.summaryText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Thông số X.509") {
+                    LabeledContent("Chủ thể (.p12)", value: rep.p12Subject)
+                    LabeledContent("Team ID", value: rep.teamID)
+                    LabeledContent("App ID", value: rep.appIdentifier)
+                    LabeledContent("Số cert trong Profile", value: "\(rep.provisionCertCount)")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("SHA-1 Fingerprint").font(.caption2).foregroundStyle(.secondary)
+                        Text(rep.p12SHA1).font(.caption2.monospaced()).textSelection(.enabled)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("SHA-256 Fingerprint").font(.caption2).foregroundStyle(.secondary)
+                        Text(rep.p12SHA256).font(.caption2.monospaced()).textSelection(.enabled)
+                    }
+                }
+            } else {
+                ContentUnavailableView(
+                    "Không đọc được chứng chỉ",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text("Không tìm thấy tệp .p12/.mobileprovision hoặc mật khẩu trong Keychain.")
+                )
+            }
+        }
+        .navigationTitle("Đối chiếu X.509")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            let prof = profile
+            let res = await Task.detached(priority: .userInitiated) {
+                CertificateCrossMatcher.verifyMatch(for: prof)
+            }.value
+            report = res
+            isLoading = false
+        }
+    }
+}
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE E: MULTI-WORKSPACE PROJECT MANAGER,
+// PLUGINS (.APPEX) MANAGER, STORAGE BREAKDOWN ANALYZER & RE-INSTALL VAULT
+// ============================================================================
+
+// MARK: - Multi-Workspace Project Slot Models & Store
+struct SavedWorkspaceProject: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var displayName: String
+    var bundleID: String
+    var version: String
+    var sourceFileName: String
+    var folderName: String
+    var originalIPASize: Int64
+    var sha256Short: String
+    var totalFilesCount: Int
+    var diskSizeBytes: Int64
+    var savedAt: Date
+
+    var formattedDiskSize: String {
+        ByteCountFormatter.string(fromByteCount: diskSizeBytes, countStyle: .file)
+    }
+}
+
+@Observable
+@MainActor
+final class WorkspaceProjectsStore {
+    var projects: [SavedWorkspaceProject] = []
+    var isWorking = false
+
+    @ObservationIgnored var onNotifyToast: ((String, Bool) -> Void)?
+
+    nonisolated static var projectsRootDir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("IPAProjects_v8", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    nonisolated private static var indexURL: URL {
+        projectsRootDir.appendingPathComponent("projects_index.json")
+    }
+
+    init() {
+        reloadProjects()
+    }
+
+    func reloadProjects() {
+        Task {
+            let loaded = await Task.detached(priority: .utility) { () -> [SavedWorkspaceProject] in
+                guard let data = try? Data(contentsOf: Self.indexURL) else { return [] }
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let list = (try? decoder.decode([SavedWorkspaceProject].self, from: data)) ?? []
+                let fm = FileManager.default
+                return list.filter {
+                    fm.fileExists(atPath: Self.projectsRootDir.appendingPathComponent($0.folderName).path)
+                }
+            }.value
+            projects = loaded.sorted { $0.savedAt > $1.savedAt }
+        }
+    }
+
+    private func persistProjects() {
+        let copy = projects
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(copy) {
+                try? data.write(to: Self.indexURL, options: .atomic)
+            }
+        }
+    }
+
+    func saveCurrentWorkspace(_ workspace: IPAWorkspaceStore, customName: String? = nil) {
+        guard let sum = workspace.summary else {
+            onNotifyToast?("Chưa có IPA nào đang mở để lưu.", true)
+            return
+        }
+        guard !isWorking else { return }
+        isWorking = true
+
+        let srcRoot = sum.workspaceRoot
+        let title = (customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? customName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : sum.displayName
+
+        Task {
+            do {
+                let saved = try await Task.detached(priority: .userInitiated) { () -> SavedWorkspaceProject in
+                    let id = UUID()
+                    let folderName = "proj_\(id.uuidString)"
+                    let destDir = Self.projectsRootDir.appendingPathComponent(folderName, isDirectory: true)
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: destDir.path) { try? fm.removeItem(at: destDir) }
+                    try fm.copyItem(at: srcRoot, to: destDir)
+                    let diskBytes = LocalizationCleaner.folderSize(destDir)
+                    return SavedWorkspaceProject(
+                        id: id,
+                        displayName: title,
+                        bundleID: sum.bundleID,
+                        version: sum.version,
+                        sourceFileName: sum.sourceFileName,
+                        folderName: folderName,
+                        originalIPASize: sum.originalIPASize,
+                        sha256Short: sum.sha256Short,
+                        totalFilesCount: sum.totalFilesCount,
+                        diskSizeBytes: diskBytes,
+                        savedAt: Date()
+                    )
+                }.value
+
+                projects.insert(saved, at: 0)
+                persistProjects()
+                isWorking = false
+                Haptics.success()
+                onNotifyToast?("Đã lưu dự án \"\(saved.displayName)\"", false)
+            } catch {
+                isWorking = false
+                Haptics.error()
+                onNotifyToast?("Không lưu được dự án: \(error.localizedDescription)", true)
+            }
+        }
+    }
+
+    func loadProject(_ project: SavedWorkspaceProject, into workspace: IPAWorkspaceStore) {
+        guard !isWorking else { return }
+        isWorking = true
+        workspace.isBusy = true
+        workspace.busyTitle = "Đang chuyển dự án"
+        workspace.busyProgress = 0.45
+        workspace.busyDetail = project.displayName
+
+        let projDir = Self.projectsRootDir.appendingPathComponent(project.folderName)
+        let activeRoot = workspace.workspaceDir
+        let undoDir = workspace.undoBackupDir
+
+        Task {
+            do {
+                let analyzed = try await Task.detached(priority: .userInitiated) { () -> IPAWorkspaceSummary in
+                    let fm = FileManager.default
+                    guard fm.fileExists(atPath: projDir.path) else {
+                        throw ZIPArchiveError.ioFailed("Thư mục dự án không còn tồn tại.")
+                    }
+                    if fm.fileExists(atPath: activeRoot.path) { try fm.removeItem(at: activeRoot) }
+                    try? fm.removeItem(at: undoDir)
+                    try fm.copyItem(at: projDir, to: activeRoot)
+                    return try IPAWorkspaceStore.analyzeWorkspace(
+                        root: activeRoot,
+                        sourceName: project.sourceFileName,
+                        originalSize: project.originalIPASize,
+                        shaShort: project.sha256Short
+                    )
+                }.value
+
+                workspace.applyLoadedProjectSummary(analyzed, projectTitle: project.displayName)
+                workspace.isBusy = false
+                isWorking = false
+                Haptics.success()
+                onNotifyToast?("Đã mở dự án \"\(project.displayName)\"", false)
+            } catch {
+                workspace.isBusy = false
+                isWorking = false
+                Haptics.error()
+                workspace.alertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func deleteProject(_ project: SavedWorkspaceProject) {
+        let dir = Self.projectsRootDir.appendingPathComponent(project.folderName)
+        try? FileManager.default.removeItem(at: dir)
+        projects.removeAll { $0.id == project.id }
+        persistProjects()
+        Haptics.light()
+        onNotifyToast?("Đã xóa dự án \(project.displayName)", false)
+    }
+}
+
+// MARK: - App Extensions (PlugIns/*.appex) Inspector & Bundle ID Synchronizer
+struct AppExtensionItem: Identifiable, Hashable, Sendable {
+    var id: String { url.path }
+    let url: URL
+    let folderName: String
+    let displayName: String
+    let bundleID: String
+    let extensionPoint: String
+    let sizeBytes: Int64
+    let isMatchingMainBundle: Bool
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+
+    var shortExtensionType: String {
+        extensionPoint
+            .replacingOccurrences(of: "com.apple.", with: "")
+            .replacingOccurrences(of: "-extension", with: "")
+    }
+}
+
+enum AppExtensionInspector {
+    static func scanPlugIns(in appBundleURL: URL, mainBundleID: String) -> [AppExtensionItem] {
+        let fm = FileManager.default
+        let plugInsDir = appBundleURL.appendingPathComponent("PlugIns")
+        guard let items = try? fm.contentsOfDirectory(at: plugInsDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return []
+        }
+
+        var results: [AppExtensionItem] = []
+        for url in items where url.pathExtension.lowercased() == "appex" {
+            let plistURL = url.appendingPathComponent("Info.plist")
+            let dict = PlistHelper.readDict(url: plistURL) ?? [:]
+            let name = (dict["CFBundleDisplayName"] as? String)
+                ?? (dict["CFBundleName"] as? String)
+                ?? url.deletingPathExtension().lastPathComponent
+            let bid = (dict["CFBundleIdentifier"] as? String) ?? "unknown"
+            let nsExt = (dict["NSExtension"] as? [String: Any]) ?? [:]
+            let extPoint = (nsExt["NSExtensionPointIdentifier"] as? String) ?? "unknown"
+            let size = LocalizationCleaner.folderSize(url)
+            let matches = bid.hasPrefix(mainBundleID + ".")
+
+            results.append(AppExtensionItem(
+                url: url,
+                folderName: url.lastPathComponent,
+                displayName: name,
+                bundleID: bid,
+                extensionPoint: extPoint,
+                sizeBytes: size,
+                isMatchingMainBundle: matches
+            ))
+        }
+        return results.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    /// Đồng bộ CFBundleIdentifier của toàn bộ PlugIns/*.appex khớp với Bundle ID mới của app chính
+    static func syncExtensionBundleIDs(in appBundleURL: URL, newMainBundleID: String) throws -> [String] {
+        let items = scanPlugIns(in: appBundleURL, mainBundleID: newMainBundleID)
+        var logs: [String] = []
+        for item in items {
+            let infoURL = item.url.appendingPathComponent("Info.plist")
+            guard var dict = PlistHelper.readDict(url: infoURL) else { continue }
+            let suffix = item.bundleID.components(separatedBy: ".").last
+                ?? item.url.deletingPathExtension().lastPathComponent
+            let targetBID = "\(newMainBundleID).\(suffix)"
+            if item.bundleID != targetBID {
+                dict["CFBundleIdentifier"] = targetBID
+                try PlistHelper.writeDict(dict, to: infoURL)
+                logs.append("✓ Đồng bộ \(item.folderName) → \(targetBID)")
+            }
+        }
+        return logs
+    }
+}
+
+// MARK: - IPA Storage Breakdown Analyzer
+struct StorageCategoryBucket: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let icon: String
+    let colorName: String
+    let bytes: Int64
+    let fileCount: Int
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var tintColor: Color {
+        switch colorName {
+        case "blue": return .blue
+        case "purple": return .purple
+        case "orange": return .orange
+        case "green": return .green
+        case "pink": return .pink
+        default: return .secondary
+        }
+    }
+}
+
+struct HeavyFileEntry: Identifiable, Hashable, Sendable {
+    var id: String { url.path }
+    let url: URL
+    let relativePath: String
+    let sizeBytes: Int64
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+}
+
+struct IPAStorageReport: Sendable {
+    let totalBytes: Int64
+    let totalFiles: Int
+    let buckets: [StorageCategoryBucket]
+    let topHeavyFiles: [HeavyFileEntry]
+
+    var formattedTotal: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+}
+
+enum IPAStorageAnalyzer {
+    private static let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "pdf", "svg", "car"]
+    private static let mediaExts: Set<String> = ["mp4", "mov", "m4v", "mp3", "m4a", "wav", "ogg", "caf", "aac", "aiff"]
+    private static let codeExts: Set<String> = ["dylib", "metallib", "momd", "nib", "storyboardc", "mlmodelc"]
+
+    static func analyze(appBundleURL: URL, mainExecutableName: String) -> IPAStorageReport {
+        let fm = FileManager.default
+        let rootPath = appBundleURL.standardizedFileURL.path
+        guard let enumerator = fm.enumerator(
+            at: appBundleURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]
+        ) else {
+            return IPAStorageReport(totalBytes: 0, totalFiles: 0, buckets: [], topHeavyFiles: [])
+        }
+
+        var binaryBytes: Int64 = 0; var binaryCount = 0
+        var imageBytes: Int64 = 0; var imageCount = 0
+        var lprojBytes: Int64 = 0; var lprojCount = 0
+        var pluginBytes: Int64 = 0; var pluginCount = 0
+        var mediaBytes: Int64 = 0; var mediaCount = 0
+        var otherBytes: Int64 = 0; var otherCount = 0
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+        var allFiles: [HeavyFileEntry] = []
+
+        for case let url as URL in enumerator {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if vals?.isDirectory == true { continue }
+            let sz = Int64(vals?.fileSize ?? 0)
+            totalBytes += sz
+            totalFiles += 1
+
+            let stdPath = url.standardizedFileURL.path
+            var rel = stdPath
+            if stdPath.hasPrefix(rootPath) {
+                rel = String(stdPath.dropFirst(rootPath.count))
+                if rel.hasPrefix("/") { rel.removeFirst() }
+            }
+
+            if sz >= 64_000 {
+                allFiles.append(HeavyFileEntry(url: url, relativePath: rel, sizeBytes: sz))
+            }
+
+            let lowerRel = rel.lowercased()
+            let ext = url.pathExtension.lowercased()
+
+            if lowerRel.hasPrefix("plugins/") || lowerRel.hasPrefix("watch/") {
+                pluginBytes += sz; pluginCount += 1
+            } else if lowerRel.contains(".lproj/") {
+                lprojBytes += sz; lprojCount += 1
+            } else if lowerRel.hasPrefix("frameworks/") || url.lastPathComponent == mainExecutableName || codeExts.contains(ext) {
+                binaryBytes += sz; binaryCount += 1
+            } else if imageExts.contains(ext) {
+                imageBytes += sz; imageCount += 1
+            } else if mediaExts.contains(ext) {
+                mediaBytes += sz; mediaCount += 1
+            } else {
+                otherBytes += sz; otherCount += 1
+            }
+        }
+
+        let rawBuckets: [StorageCategoryBucket] = [
+            StorageCategoryBucket(id: "bin", title: "Binary & Frameworks", icon: "cpu", colorName: "blue", bytes: binaryBytes, fileCount: binaryCount),
+            StorageCategoryBucket(id: "img", title: "Hình ảnh & Assets.car", icon: "photo", colorName: "orange", bytes: imageBytes, fileCount: imageCount),
+            StorageCategoryBucket(id: "media", title: "Âm thanh & Video", icon: "waveform", colorName: "pink", bytes: mediaBytes, fileCount: mediaCount),
+            StorageCategoryBucket(id: "plugin", title: "PlugIns & Watch", icon: "puzzlepiece.extension", colorName: "purple", bytes: pluginBytes, fileCount: pluginCount),
+            StorageCategoryBucket(id: "lproj", title: "Gói ngôn ngữ (.lproj)", icon: "globe", colorName: "green", bytes: lprojBytes, fileCount: lprojCount),
+            StorageCategoryBucket(id: "other", title: "Dữ liệu & Tài nguyên khác", icon: "doc", colorName: "gray", bytes: otherBytes, fileCount: otherCount)
+        ]
+        .filter { $0.bytes > 0 }
+        .sorted { $0.bytes > $1.bytes }
+
+        let top30 = Array(allFiles.sorted { $0.sizeBytes > $1.sizeBytes }.prefix(30))
+        return IPAStorageReport(
+            totalBytes: totalBytes,
+            totalFiles: totalFiles,
+            buckets: rawBuckets,
+            topHeavyFiles: top30
+        )
+    }
+}
+
+// MARK: - Minimalist UI: Multi-Workspace Projects View
+struct WorkspaceProjectsView: View {
+    let projectsStore: WorkspaceProjectsStore
+    let workspace: IPAWorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showSavePrompt = false
+    @State private var saveNameInput = ""
+
+    var body: some View {
+        List {
+            if let sum = workspace.summary {
+                Section("Workspace đang mở") {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(sum.displayName)
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(sum.bundleID) • v\(sum.version)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            saveNameInput = sum.displayName
+                            showSavePrompt = true
+                        } label: {
+                            Label("Lưu dự án", systemImage: "square.and.arrow.down")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                        .disabled(projectsStore.isWorking)
+                    }
+                }
+            }
+
+            Section("Dự án đã lưu (\(projectsStore.projects.count))") {
+                if projectsStore.projects.isEmpty {
+                    ContentUnavailableView(
+                        "Chưa có dự án nào",
+                        systemImage: "square.stack.3d.up",
+                        description: Text("Lưu IPA đang chỉnh sửa để chuyển qua lại giữa nhiều ứng dụng mà không mất tiến độ.")
+                    )
+                } else {
+                    ForEach(projectsStore.projects) { proj in
+                        Button {
+                            projectsStore.loadProject(proj, into: workspace)
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(proj.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(proj.formattedDiskSize)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text("\(proj.bundleID) • v\(proj.version)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("Lưu lúc: \(proj.savedAt.formatted(date: .abbreviated, time: .shortened)) • \(proj.totalFilesCount) tệp")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                projectsStore.deleteProject(proj)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Dự án Workspace")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("Lưu Workspace hiện tại", isPresented: $showSavePrompt) {
+            TextField("Tên dự án", text: $saveNameInput)
+            Button("Lưu") {
+                projectsStore.saveCurrentWorkspace(workspace, customName: saveNameInput)
+            }
+            Button("Hủy", role: .cancel) {}
+        }
+        .onAppear {
+            projectsStore.reloadProjects()
+        }
+    }
+}
+
+// MARK: - Minimalist UI: PlugIns (.appex) Manager View
+struct PlugInsManagerView: View {
+    let store: IPAWorkspaceStore
+    @State private var extensions: [AppExtensionItem] = []
+    @State private var isLoading = true
+
+    private var hasMismatchedIDs: Bool {
+        extensions.contains(where: { !$0.isMatchingMainBundle })
+    }
+
+    var body: some View {
+        List {
+            if isLoading {
+                ProgressView("Đang quét PlugIns...")
+            } else if extensions.isEmpty {
+                ContentUnavailableView(
+                    "Không có PlugIns (.appex)",
+                    systemImage: "checkmark.circle",
+                    description: Text("Thư mục PlugIns trống — tối ưu sẵn cho tài khoản Free Apple ID.")
+                )
+            } else {
+                Section {
+                    if hasMismatchedIDs {
+                        Button {
+                            syncAllExtensionIDs()
+                        } label: {
+                            Label("Đồng bộ Bundle ID khớp App chính", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        store.removeFolderFromApp("PlugIns")
+                        extensions = []
+                    } label: {
+                        Label("Xóa toàn bộ thư mục PlugIns", systemImage: "trash")
+                    }
+                } footer: {
+                    Text("Khi nhân bản (Clone) app có Widget/Extension, các .appex bắt buộc có Bundle ID bắt đầu bằng Bundle ID app chính, hoặc xóa bớt các extension không cần thiết.")
+                }
+
+                Section("Danh sách Extension (\(extensions.count))") {
+                    ForEach(extensions) { ext in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(ext.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(ext.formattedSize)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(ext.bundleID)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(ext.isMatchingMainBundle ? Color.secondary : Color.orange)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(ext.shortExtensionType)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.purple)
+                                if !ext.isMatchingMainBundle {
+                                    Text("Lệch Bundle ID")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(Color.orange)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                removeSingleExtension(ext)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Quản lý PlugIns")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await reloadExtensions()
+        }
+    }
+
+    private func reloadExtensions() async {
+        guard let sum = store.summary else {
+            isLoading = false
+            return
+        }
+        let appURL = sum.appBundleURL
+        let bid = sum.bundleID
+        let found = await Task.detached(priority: .userInitiated) {
+            AppExtensionInspector.scanPlugIns(in: appURL, mainBundleID: bid)
+        }.value
+        extensions = found
+        isLoading = false
+    }
+
+    private func removeSingleExtension(_ ext: AppExtensionItem) {
+        let target = ext.url
+        let backupDir = store.undoBackupDir
+        let name = ext.folderName
+        Task {
+            do {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: "Xóa PlugIns/\(name)", for: [target], rootBackupDir: backupDir)
+                    try FileManager.default.removeItem(at: target)
+                    return s
+                }.value
+                store.pushUndoStep(step)
+                store.changeLog.insert("✓ Đã xóa PlugIns/\(name)", at: 0)
+                extensions.removeAll { $0.id == ext.id }
+                store.refreshWorkspace()
+                Haptics.light()
+                store.showToast("Đã xóa \(name)")
+            } catch {
+                store.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func syncAllExtensionIDs() {
+        guard let sum = store.summary else { return }
+        let appURL = sum.appBundleURL
+        let bid = sum.bundleID
+        let backupDir = store.undoBackupDir
+        let plistTargets = extensions.map { $0.url.appendingPathComponent("Info.plist") }
+
+        Task {
+            do {
+                let (step, logs) = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: "Đồng bộ PlugIns Bundle ID", for: plistTargets, rootBackupDir: backupDir)
+                    let out = try AppExtensionInspector.syncExtensionBundleIDs(in: appURL, newMainBundleID: bid)
+                    return (s, out)
+                }.value
+                store.pushUndoStep(step)
+                for l in logs.reversed() { store.changeLog.insert(l, at: 0) }
+                await reloadExtensions()
+                store.refreshWorkspace()
+                Haptics.success()
+                store.showToast("Đã đồng bộ \(logs.count) Extension")
+            } catch {
+                Haptics.error()
+                store.alertMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Minimalist UI: IPA Storage Breakdown & Slimmer View
+struct IPAStorageBreakdownView: View {
+    let store: IPAWorkspaceStore
+    @State private var report: IPAStorageReport?
+    @State private var isLoading = true
+
+    var body: some View {
+        List {
+            if isLoading {
+                ProgressView("Đang tính dung lượng từng thành phần...")
+            } else if let rep = report {
+                Section("Phân bổ dung lượng (\(rep.formattedTotal) • \(rep.totalFiles) tệp)") {
+                    ForEach(rep.buckets) { bucket in
+                        let ratio = rep.totalBytes > 0 ? Double(bucket.bytes) / Double(rep.totalBytes) : 0
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label(bucket.title, systemImage: bucket.icon)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(bucket.tintColor)
+                                Spacer()
+                                Text("\(bucket.formattedSize) (\(Int(ratio * 100))%)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: ratio)
+                                .tint(bucket.tintColor)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section("Top \(rep.topHeavyFiles.count) tệp nặng nhất (Vuốt để xóa)") {
+                    ForEach(rep.topHeavyFiles) { file in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.url.lastPathComponent)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(file.relativePath)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Text(file.formattedSize)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                deleteHeavyFile(file)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Phân tích Dung lượng")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await loadReport()
+        }
+    }
+
+    private func loadReport() async {
+        guard let sum = store.summary else {
+            isLoading = false
+            return
+        }
+        let appURL = sum.appBundleURL
+        let execName = sum.executableName
+        let res = await Task.detached(priority: .userInitiated) {
+            IPAStorageAnalyzer.analyze(appBundleURL: appURL, mainExecutableName: execName)
+        }.value
+        report = res
+        isLoading = false
+    }
+
+    private func deleteHeavyFile(_ file: HeavyFileEntry) {
+        let target = file.url
+        let backupDir = store.undoBackupDir
+        let name = file.url.lastPathComponent
+
+        Task {
+            do {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: "Xóa tệp nặng \(name)", for: [target], rootBackupDir: backupDir)
+                    try FileManager.default.removeItem(at: target)
+                    return s
+                }.value
+                store.pushUndoStep(step)
+                store.changeLog.insert("✓ Đã xóa tệp nặng: \(file.relativePath)", at: 0)
+                store.refreshWorkspace()
+                await loadReport()
+                Haptics.light()
+                store.showToast("Đã xóa \(name) (giảm \(file.formattedSize))")
+            } catch {
+                store.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE F: MOD RECIPES ENGINE, LIVE BASELINE DIFF,
+// FULL-IPA CONTENT GREP & LOCALIZATION (.STRINGS) VISUAL EDITOR
+// ============================================================================
+
+// MARK: - Mod Automation Recipes (1-Tap Reusable Patch Pipelines + JSON Share/Import)
+struct ModRecipe: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var name: String
+    var detail: String
+    var icon: String
+    var isBuiltIn: Bool
+    var stripLocalizations: Bool
+    var syncPlugInsBundleID: Bool
+    var actions: [AIPatchAction]
+    var createdAt: Date
+
+    static let builtInDefaults: [ModRecipe] = [
+        ModRecipe(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111101") ?? UUID(),
+            name: "Chuẩn Sideload Free Apple ID",
+            detail: "Xóa PlugIns, Watch, _CodeSignature; bật FileSharing và gỡ UISupportedDevices.",
+            icon: "wand.and.stars",
+            isBuiltIn: true,
+            stripLocalizations: false,
+            syncPlugInsBundleID: false,
+            actions: [
+                AIPatchAction(type: "delete_path", key: nil, value: nil, valueType: nil, path: "PlugIns", content: nil, find: nil, replace: nil, note: "Xóa PlugIns"),
+                AIPatchAction(type: "delete_path", key: nil, value: nil, valueType: nil, path: "Watch", content: nil, find: nil, replace: nil, note: "Xóa Watch"),
+                AIPatchAction(type: "delete_path", key: nil, value: nil, valueType: nil, path: "_CodeSignature", content: nil, find: nil, replace: nil, note: "Xóa chữ ký cũ"),
+                AIPatchAction(type: "set_plist", key: "UIFileSharingEnabled", value: "true", valueType: "bool", path: nil, content: nil, find: nil, replace: nil, note: "Bật FileSharing"),
+                AIPatchAction(type: "set_plist", key: "LSSupportsOpeningDocumentsInPlace", value: "true", valueType: "bool", path: nil, content: nil, find: nil, replace: nil, note: "Mở trực tiếp từ Tệp"),
+                AIPatchAction(type: "delete_plist", key: "UISupportedDevices", value: nil, valueType: nil, path: nil, content: nil, find: nil, replace: nil, note: "Gỡ giới hạn thiết bị")
+            ],
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        ),
+        ModRecipe(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111102") ?? UUID(),
+            name: "Siêu gọn dung lượng + Sideload",
+            detail: "Dọn PlugIns/Watch, xóa ngôn ngữ thừa (chỉ giữ Anh + Việt), bật FileSharing.",
+            icon: "arrow.down.right.and.arrow.up.left",
+            isBuiltIn: true,
+            stripLocalizations: true,
+            syncPlugInsBundleID: false,
+            actions: [
+                AIPatchAction(type: "delete_path", key: nil, value: nil, valueType: nil, path: "PlugIns", content: nil, find: nil, replace: nil, note: "Xóa PlugIns"),
+                AIPatchAction(type: "delete_path", key: nil, value: nil, valueType: nil, path: "Watch", content: nil, find: nil, replace: nil, note: "Xóa Watch"),
+                AIPatchAction(type: "set_plist", key: "UIFileSharingEnabled", value: "true", valueType: "bool", path: nil, content: nil, find: nil, replace: nil, note: "Bật FileSharing"),
+                AIPatchAction(type: "delete_plist", key: "UISupportedDevices", value: nil, valueType: nil, path: nil, content: nil, find: nil, replace: nil, note: "Gỡ giới hạn thiết bị")
+            ],
+            createdAt: Date(timeIntervalSince1970: 1_700_000_001)
+        ),
+        ModRecipe(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111103") ?? UUID(),
+            name: "Mở khóa iPad + Tương thích iOS 14",
+            detail: "Hạ MinimumOSVersion xuống 14.0, mở UIDeviceFamily [1, 2], tắt bắt buộc full screen.",
+            icon: "ipad.and.iphone",
+            isBuiltIn: true,
+            stripLocalizations: false,
+            syncPlugInsBundleID: false,
+            actions: [
+                AIPatchAction(type: "set_plist", key: "MinimumOSVersion", value: "14.0", valueType: "string", path: nil, content: nil, find: nil, replace: nil, note: "Hạ MinOS"),
+                AIPatchAction(type: "set_plist", key: "UIDeviceFamily", value: "1, 2", valueType: "array_int", path: nil, content: nil, find: nil, replace: nil, note: "Hỗ trợ iPhone + iPad"),
+                AIPatchAction(type: "set_plist", key: "UIRequiresFullScreen", value: "false", valueType: "bool", path: nil, content: nil, find: nil, replace: nil, note: "Hỗ trợ đa nhiệm iPad"),
+                AIPatchAction(type: "delete_plist", key: "UISupportedDevices", value: nil, valueType: nil, path: nil, content: nil, find: nil, replace: nil, note: "Gỡ giới hạn thiết bị")
+            ],
+            createdAt: Date(timeIntervalSince1970: 1_700_000_002)
+        ),
+        ModRecipe(
+            id: UUID(uuidString: "11111111-1111-1111-1111-111111111104") ?? UUID(),
+            name: "Vượt ép cập nhật (v99.9.9) + Tắt hạn chế",
+            detail: "Đặt Version 99.9.9 (99999) và bật UIFileSharingEnabled.",
+            icon: "arrow.up.forward.circle",
+            isBuiltIn: true,
+            stripLocalizations: false,
+            syncPlugInsBundleID: false,
+            actions: [
+                AIPatchAction(type: "set_plist", key: "CFBundleShortVersionString", value: "99.9.9", valueType: "string", path: nil, content: nil, find: nil, replace: nil, note: "Giả lập Version"),
+                AIPatchAction(type: "set_plist", key: "CFBundleVersion", value: "99999", valueType: "string", path: nil, content: nil, find: nil, replace: nil, note: "Giả lập Build"),
+                AIPatchAction(type: "set_plist", key: "UIFileSharingEnabled", value: "true", valueType: "bool", path: nil, content: nil, find: nil, replace: nil, note: "Bật FileSharing")
+            ],
+            createdAt: Date(timeIntervalSince1970: 1_700_000_003)
+        )
+    ]
+}
+
+@Observable
+@MainActor
+final class ModRecipeStore {
+    var customRecipes: [ModRecipe] = []
+    @ObservationIgnored var onNotifyToast: ((String, Bool) -> Void)?
+
+    var allRecipes: [ModRecipe] {
+        ModRecipe.builtInDefaults + customRecipes
+    }
+
+    nonisolated private static var recipesFileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("CustomModRecipes_v8.json")
+    }
+
+    init() {
+        loadCustomRecipes()
+    }
+
+    func loadCustomRecipes() {
+        Task {
+            let loaded = await Task.detached(priority: .utility) { () -> [ModRecipe] in
+                guard let data = try? Data(contentsOf: Self.recipesFileURL) else { return [] }
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                return (try? decoder.decode([ModRecipe].self, from: data)) ?? []
+            }.value
+            customRecipes = loaded
+        }
+    }
+
+    private func persist() {
+        let copy = customRecipes
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted]
+            if let data = try? encoder.encode(copy) {
+                try? data.write(to: Self.recipesFileURL, options: .atomic)
+            }
+        }
+    }
+
+    func saveRecipe(_ recipe: ModRecipe) {
+        if let idx = customRecipes.firstIndex(where: { $0.id == recipe.id }) {
+            customRecipes[idx] = recipe
+        } else {
+            customRecipes.insert(recipe, at: 0)
+        }
+        persist()
+        Haptics.success()
+        onNotifyToast?("Đã lưu công thức \"\(recipe.name)\"", false)
+    }
+
+    func deleteRecipe(_ recipe: ModRecipe) {
+        guard !recipe.isBuiltIn else { return }
+        customRecipes.removeAll { $0.id == recipe.id }
+        persist()
+        Haptics.light()
+        onNotifyToast?("Đã xóa công thức \"\(recipe.name)\"", false)
+    }
+
+    func exportRecipeJSON(_ recipe: ModRecipe) -> String? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(recipe) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func importRecipeFromJSON(_ rawJSON: String) {
+        let trimmed = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8) else {
+            onNotifyToast?("Chuỗi JSON không hợp lệ", true)
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            var decoded = try decoder.decode(ModRecipe.self, from: data)
+            decoded = ModRecipe(
+                id: UUID(),
+                name: decoded.name,
+                detail: decoded.detail,
+                icon: decoded.icon.isEmpty ? "wand.and.stars" : decoded.icon,
+                isBuiltIn: false,
+                stripLocalizations: decoded.stripLocalizations,
+                syncPlugInsBundleID: decoded.syncPlugInsBundleID,
+                actions: decoded.actions,
+                createdAt: Date()
+            )
+            saveRecipe(decoded)
+        } catch {
+            // Hỗ trợ nhập trực tiếp JSON dạng AIPatchEnvelope từ AI Studio
+            if let env = try? JSONDecoder().decode(AIPatchEnvelope.self, from: data), !env.actions.isEmpty {
+                let converted = ModRecipe(
+                    id: UUID(),
+                    name: env.summary ?? "Công thức từ AI Patch",
+                    detail: "Nhập từ khối ipa_patch (\(env.actions.count) bước).",
+                    icon: "sparkles",
+                    isBuiltIn: false,
+                    stripLocalizations: false,
+                    syncPlugInsBundleID: false,
+                    actions: env.actions,
+                    createdAt: Date()
+                )
+                saveRecipe(converted)
+            } else {
+                Haptics.error()
+                onNotifyToast?("Không giải mã được JSON công thức: \(error.localizedDescription)", true)
+            }
+        }
+    }
+
+    func execute(_ recipe: ModRecipe, on workspace: IPAWorkspaceStore) {
+        guard let sum = workspace.summary else {
+            onNotifyToast?("Hãy mở một file .ipa trước khi chạy công thức.", true)
+            return
+        }
+
+        let appBundle = sum.appBundleURL
+        let wsRoot = sum.workspaceRoot
+        let backupDir = workspace.undoBackupDir
+        let actions = recipe.actions
+        let stripLproj = recipe.stripLocalizations
+        let syncPlugIns = recipe.syncPlugInsBundleID
+        let label = "Công thức: \(recipe.name)"
+
+        workspace.isBusy = true
+        workspace.busyTitle = "Đang chạy \(recipe.name)"
+        workspace.busyProgress = 0.35
+        workspace.busyDetail = "Tạo bản sao lưu Undo & áp dụng thay đổi..."
+
+        Task {
+            let (step, logs) = await Task.detached(priority: .userInitiated) { () -> (UndoStep?, [String]) in
+                var targets = AIPatchEngine.targetURLs(for: actions, appBundleURL: appBundle, workspaceRoot: wsRoot)
+                let removableLproj = stripLproj ? LocalizationCleaner.removableURLs(in: appBundle) : []
+                for u in removableLproj where !targets.contains(u) { targets.append(u) }
+
+                let plugIns = syncPlugIns ? AppExtensionInspector.scanPlugIns(in: appBundle, mainBundleID: sum.bundleID) : []
+                for ext in plugIns {
+                    let pURL = ext.url.appendingPathComponent("Info.plist")
+                    if !targets.contains(pURL) { targets.append(pURL) }
+                }
+
+                let undoStep = IPAWorkspaceStore.createUndoStep(label: label, for: targets, rootBackupDir: backupDir)
+                var allLogs = AIPatchEngine.apply(actions: actions, appBundleURL: appBundle, workspaceRoot: wsRoot)
+
+                if stripLproj && !removableLproj.isEmpty {
+                    var removedCount = 0
+                    for u in removableLproj {
+                        if (try? FileManager.default.removeItem(at: u)) != nil { removedCount += 1 }
+                    }
+                    allLogs.append("✓ Đã dọn \(removedCount) gói ngôn ngữ .lproj")
+                }
+
+                if syncPlugIns {
+                    let freshBID = (PlistHelper.readDict(url: sum.infoPlistURL)?["CFBundleIdentifier"] as? String) ?? sum.bundleID
+                    if let syncLogs = try? AppExtensionInspector.syncExtensionBundleIDs(in: appBundle, newMainBundleID: freshBID) {
+                        allLogs.append(contentsOf: syncLogs)
+                    }
+                }
+                return (undoStep, allLogs)
+            }.value
+
+            workspace.pushUndoStep(step)
+            for l in logs.reversed() { workspace.changeLog.insert(l, at: 0) }
+            workspace.isBusy = false
+            workspace.refreshWorkspace()
+            Haptics.success()
+            workspace.showToast("Đã hoàn tất công thức \"\(recipe.name)\"")
+        }
+    }
+}
+
+// MARK: - Baseline Snapshot & Live Workspace Diff Engine
+struct IPABaselineSnapshot: Codable, Sendable {
+    let capturedAt: Date
+    let files: [String: Int64]
+    let infoPlistFlat: [String: String]
+}
+
+struct PlistKeyDiffItem: Identifiable, Hashable, Sendable {
+    var id: String { key }
+    let key: String
+    let oldValue: String?
+    let newValue: String?
+}
+
+struct IPAWorkspaceDiffReport: Sendable {
+    let addedFiles: [String]
+    let deletedFiles: [String]
+    let modifiedFiles: [String]
+    let plistDiffs: [PlistKeyDiffItem]
+
+    var totalChanges: Int {
+        addedFiles.count + deletedFiles.count + modifiedFiles.count + plistDiffs.count
+    }
+}
+
+enum IPADiffEngine {
+    static func snapshotFileURL(workspaceRoot: URL) -> URL {
+        workspaceRoot.appendingPathComponent(".tueehub_baseline_v8.json")
+    }
+
+    static func flattenPlist(_ dict: [String: Any]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in dict {
+            if let s = v as? String {
+                out[k] = s
+            } else if let num = v as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    out[k] = num.boolValue ? "true" : "false"
+                } else {
+                    out[k] = "\(num)"
+                }
+            } else if let arr = v as? [Any] {
+                out[k] = "[\(arr.count) mục] \(arr.prefix(4).map { "\($0)" }.joined(separator: ", "))"
+            } else if let sub = v as? [String: Any] {
+                out[k] = "{\(sub.count) khóa}"
+            } else {
+                out[k] = "\(v)"
+            }
+        }
+        return out
+    }
+
+    static func captureBaseline(appBundleURL: URL, workspaceRoot: URL) {
+        let fm = FileManager.default
+        let rootPath = appBundleURL.standardizedFileURL.path
+        var files: [String: Int64] = [:]
+
+        if let e = fm.enumerator(at: appBundleURL, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) {
+            for case let url as URL in e {
+                let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                if vals?.isDirectory == true { continue }
+                let std = url.standardizedFileURL.path
+                guard std.hasPrefix(rootPath) else { continue }
+                var rel = String(std.dropFirst(rootPath.count))
+                if rel.hasPrefix("/") { rel.removeFirst() }
+                if !rel.isEmpty {
+                    files[rel] = Int64(vals?.fileSize ?? 0)
+                }
+            }
+        }
+
+        let infoURL = appBundleURL.appendingPathComponent("Info.plist")
+        let plistDict = PlistHelper.readDict(url: infoURL) ?? [:]
+        let snap = IPABaselineSnapshot(
+            capturedAt: Date(),
+            files: files,
+            infoPlistFlat: flattenPlist(plistDict)
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(snap) {
+            try? data.write(to: snapshotFileURL(workspaceRoot: workspaceRoot), options: .atomic)
+        }
+    }
+
+    static func computeDiff(appBundleURL: URL, workspaceRoot: URL) -> IPAWorkspaceDiffReport? {
+        let snapURL = snapshotFileURL(workspaceRoot: workspaceRoot)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: snapURL),
+              let baseline = try? decoder.decode(IPABaselineSnapshot.self, from: data) else {
+            return nil
+        }
+
+        let fm = FileManager.default
+        let rootPath = appBundleURL.standardizedFileURL.path
+        var currentFiles: [String: Int64] = [:]
+
+        if let e = fm.enumerator(at: appBundleURL, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) {
+            for case let url as URL in e {
+                let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                if vals?.isDirectory == true { continue }
+                let std = url.standardizedFileURL.path
+                guard std.hasPrefix(rootPath) else { continue }
+                var rel = String(std.dropFirst(rootPath.count))
+                if rel.hasPrefix("/") { rel.removeFirst() }
+                if !rel.isEmpty {
+                    currentFiles[rel] = Int64(vals?.fileSize ?? 0)
+                }
+            }
+        }
+
+        var added: [String] = []
+        var deleted: [String] = []
+        var modified: [String] = []
+
+        for (path, curSize) in currentFiles {
+            if let oldSize = baseline.files[path] {
+                if oldSize != curSize { modified.append(path) }
+            } else {
+                added.append(path)
+            }
+        }
+        for path in baseline.files.keys where currentFiles[path] == nil {
+            deleted.append(path)
+        }
+
+        let curPlist = flattenPlist(PlistHelper.readDict(url: appBundleURL.appendingPathComponent("Info.plist")) ?? [:])
+        let allKeys = Set(baseline.infoPlistFlat.keys).union(curPlist.keys).sorted()
+        var plistDiffs: [PlistKeyDiffItem] = []
+
+        for k in allKeys {
+            let oldV = baseline.infoPlistFlat[k]
+            let newV = curPlist[k]
+            if oldV != newV {
+                plistDiffs.append(PlistKeyDiffItem(key: k, oldValue: oldV, newValue: newV))
+            }
+        }
+
+        return IPAWorkspaceDiffReport(
+            addedFiles: added.sorted(),
+            deletedFiles: deleted.sorted(),
+            modifiedFiles: modified.sorted(),
+            plistDiffs: plistDiffs
+        )
+    }
+}
+
+// MARK: - Full-IPA Content Grep Engine (Search inside text/json/plist/strings/xml)
+struct ContentGrepMatch: Identifiable, Hashable, Sendable {
+    var id: String { "\(relativePath):\(lineNumber)" }
+    let fileURL: URL
+    let relativePath: String
+    let fileName: String
+    let fileSizeBytes: Int64
+    let lineNumber: Int
+    let snippet: String
+}
+
+enum IPAContentGrepEngine {
+    private static let searchableExts: Set<String> = [
+        "plist", "strings", "json", "txt", "xml", "entitlements",
+        "cfg", "ini", "lua", "luau", "js", "html", "css", "md", "yaml", "yml"
+    ]
+
+    static func grep(
+        in appBundleURL: URL,
+        query: String,
+        caseSensitive: Bool = false,
+        maxMatches: Int = 150
+    ) -> [ContentGrepMatch] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else { return [] }
+
+        let fm = FileManager.default
+        let rootPath = appBundleURL.standardizedFileURL.path
+        guard let enumerator = fm.enumerator(
+            at: appBundleURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]
+        ) else { return [] }
+
+        var results: [ContentGrepMatch] = []
+        let options: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+
+        for case let url as URL in enumerator {
+            if results.count >= maxMatches { break }
+            let ext = url.pathExtension.lowercased()
+            guard searchableExts.contains(ext) else { continue }
+
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if vals?.isDirectory == true { continue }
+            let sz = Int64(vals?.fileSize ?? 0)
+            guard sz > 0 && sz <= 1_500_000 else { continue }
+
+            let content: String?
+            if ext == "plist" || ext == "strings" {
+                content = PlistHelper.plistToXMLString(url: url)
+                    ?? (try? String(contentsOf: url, encoding: .utf8))
+                    ?? (try? String(contentsOf: url, encoding: .utf16))
+            } else {
+                content = try? String(contentsOf: url, encoding: .utf8)
+            }
+            guard let text = content, text.range(of: q, options: options) != nil else { continue }
+
+            let stdPath = url.standardizedFileURL.path
+            var rel = stdPath
+            if stdPath.hasPrefix(rootPath) {
+                rel = String(stdPath.dropFirst(rootPath.count))
+                if rel.hasPrefix("/") { rel.removeFirst() }
+            }
+
+            let lines = text.components(separatedBy: .newlines)
+            var fileHits = 0
+            for (idx, line) in lines.enumerated() {
+                if line.range(of: q, options: options) != nil {
+                    let cleanSnippet = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    results.append(ContentGrepMatch(
+                        fileURL: url,
+                        relativePath: rel,
+                        fileName: url.lastPathComponent,
+                        fileSizeBytes: sz,
+                        lineNumber: idx + 1,
+                        snippet: String(cleanSnippet.prefix(160))
+                    ))
+                    fileHits += 1
+                    if fileHits >= 4 || results.count >= maxMatches { break }
+                }
+            }
+        }
+        return results
+    }
+}
+
+// MARK: - Localization (.strings) Visual Key-Value Parser & Editor
+struct StringsEntryItem: Identifiable, Hashable, Sendable {
+    let id: UUID
+    var key: String
+    var value: String
+
+    init(id: UUID = UUID(), key: String, value: String) {
+        self.id = id
+        self.key = key
+        self.value = value
+    }
+}
+
+enum StringsFileCodec {
+    static func load(url: URL) throws -> [StringsEntryItem] {
+        let data = try Data(contentsOf: url)
+        // PropertyListSerialization natively reads binary, XML, AND ASCII OpenStep `.strings`!
+        if let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            return dict.keys
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                .map { StringsEntryItem(key: $0, value: "\(dict[$0] ?? "")") }
+        }
+        // Fallback manual UTF-8/UTF-16 parser
+        let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? ""
+        var entries: [StringsEntryItem] = []
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("\""), let eqRange = trimmed.range(of: "\" = \"") else { continue }
+            let key = String(trimmed[trimmed.index(after: trimmed.startIndex)..<eqRange.lowerBound])
+            var val = String(trimmed[eqRange.upperBound...])
+            if val.hasSuffix("\";") { val.removeLast(2) }
+            else if val.hasSuffix("\"") { val.removeLast() }
+            entries.append(StringsEntryItem(key: key, value: val))
+        }
+        return entries
+    }
+
+    static func save(_ entries: [StringsEntryItem], to url: URL) throws {
+        var dict: [String: String] = [:]
+        for item in entries {
+            let k = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty { dict[k] = item.value }
+        }
+        let xmlData = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        try xmlData.write(to: url, options: .atomic)
+    }
+}
+
+// MARK: - Minimalist UI: Mod Recipes View & Editor
+struct ModRecipesView: View {
+    let recipeStore: ModRecipeStore
+    let workspace: IPAWorkspaceStore
+
+    @State private var showCreateSheet = false
+    @State private var showImportAlert = false
+    @State private var importJSONText = ""
+
+    var body: some View {
+        List {
+            Section("Công thức chuẩn sẵn có") {
+                ForEach(ModRecipe.builtInDefaults) { recipe in
+                    recipeRow(recipe)
+                }
+            }
+
+            Section("Công thức của bạn (\(recipeStore.customRecipes.count))") {
+                if recipeStore.customRecipes.isEmpty {
+                    Text("Bấm dấu + phía trên để tự tạo hoặc dán JSON công thức từ AI Studio.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(recipeStore.customRecipes) { recipe in
+                        recipeRow(recipe)
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    recipeStore.deleteRecipe(recipe)
+                                } label: {
+                                    Label("Xóa", systemImage: "trash")
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Công thức Mod")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        Haptics.light()
+                        showCreateSheet = true
+                    } label: {
+                        Label("Tạo công thức mới", systemImage: "plus")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        importJSONText = UIPasteboard.general.string ?? ""
+                        showImportAlert = true
+                    } label: {
+                        Label("Nhập từ JSON / Clipboard", systemImage: "doc.on.clipboard")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
+            }
+        }
+        .sheet(isPresented: $showCreateSheet) {
+            ModRecipeCreateSheet(recipeStore: recipeStore)
+        }
+        .sheet(isPresented: $showImportAlert) {
+            NavigationStack {
+                Form {
+                    Section("Dán JSON công thức hoặc khối ipa_patch") {
+                        TextEditor(text: $importJSONText)
+                            .font(.caption.monospaced())
+                            .frame(minHeight: 220)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                }
+                .navigationTitle("Nhập Công thức JSON")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Hủy") { showImportAlert = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Nhập") {
+                            recipeStore.importRecipeFromJSON(importJSONText)
+                            showImportAlert = false
+                        }
+                        .disabled(importJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    private func recipeRow(_ recipe: ModRecipe) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: recipe.icon)
+                .font(.title3)
+                .foregroundStyle(.tint)
+                .frame(width: 28)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(recipe.name)
+                    .font(.subheadline.weight(.semibold))
+                Text(recipe.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("\(recipe.actions.count) lệnh\(recipe.stripLocalizations ? " • Dọn .lproj" : "")\(recipe.syncPlugInsBundleID ? " • Đồng bộ PlugIns" : "")")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            Spacer(minLength: 6)
+
+            Button("Chạy") {
+                recipeStore.execute(recipe, on: workspace)
+            }
+            .font(.caption.weight(.bold))
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .disabled(workspace.summary == nil)
+        }
+        .padding(.vertical, 3)
+        .contextMenu {
+            Button {
+                if let json = recipeStore.exportRecipeJSON(recipe) {
+                    UIPasteboard.general.string = json
+                    Haptics.light()
+                    workspace.showToast("Đã sao chép JSON công thức")
+                }
+            } label: {
+                Label("Sao chép JSON chia sẻ", systemImage: "square.and.arrow.up")
+            }
+        }
+    }
+}
+
+private struct ModRecipeCreateSheet: View {
+    let recipeStore: ModRecipeStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var detail = ""
+    @State private var stripLproj = false
+    @State private var syncPlugIns = false
+    @State private var actions: [AIPatchAction] = []
+
+    @State private var stepType = "set_plist"
+    @State private var stepKey = ""
+    @State private var stepValue = ""
+    @State private var stepValueType = "string"
+    @State private var stepPath = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Thông tin công thức") {
+                    TextField("Tên công thức (vd: Mod Game Cá Nhân)", text: $name)
+                    TextField("Mô tả ngắn", text: $detail)
+                    Toggle("Tự động xóa ngôn ngữ thừa (.lproj)", isOn: $stripLproj)
+                    Toggle("Đồng bộ Bundle ID PlugIns", isOn: $syncPlugIns)
+                }
+
+                Section("Thêm bước thao tác") {
+                    Picker("Loại lệnh", selection: $stepType) {
+                        Text("Sửa Info.plist (set_plist)").tag("set_plist")
+                        Text("Xóa key Info.plist (delete_plist)").tag("delete_plist")
+                        Text("Xóa tệp/thư mục (delete_path)").tag("delete_path")
+                    }
+
+                    if stepType == "set_plist" || stepType == "delete_plist" {
+                        TextField("Tên key (vd: UIFileSharingEnabled)", text: $stepKey)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    if stepType == "set_plist" {
+                        TextField("Giá trị (vd: true)", text: $stepValue)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Picker("Kiểu giá trị", selection: $stepValueType) {
+                            Text("String").tag("string")
+                            Text("Bool").tag("bool")
+                            Text("Int").tag("int")
+                            Text("Array Int").tag("array_int")
+                        }
+                    }
+                    if stepType == "delete_path" {
+                        TextField("Đường dẫn trong .app (vd: PlugIns)", text: $stepPath)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+
+                    Button("Thêm bước này") {
+                        let act = AIPatchAction(
+                            type: stepType,
+                            key: stepKey.isEmpty ? nil : stepKey,
+                            value: stepValue.isEmpty ? nil : stepValue,
+                            valueType: stepType == "set_plist" ? stepValueType : nil,
+                            path: stepPath.isEmpty ? nil : stepPath,
+                            content: nil,
+                            find: nil,
+                            replace: nil,
+                            note: nil
+                        )
+                        actions.append(act)
+                        stepKey = ""
+                        stepValue = ""
+                        stepPath = ""
+                        Haptics.light()
+                    }
+                    .disabled(
+                        (stepType == "set_plist" && (stepKey.isEmpty || stepValue.isEmpty))
+                        || (stepType == "delete_plist" && stepKey.isEmpty)
+                        || (stepType == "delete_path" && stepPath.isEmpty)
+                    )
+                }
+
+                if !actions.isEmpty {
+                    Section("Các bước đã thêm (\(actions.count))") {
+                        ForEach(actions) { act in
+                            Text(act.displayTitle)
+                                .font(.caption.monospaced())
+                        }
+                        .onDelete { offsets in
+                            actions.remove(atOffsets: offsets)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Tạo Công thức Mod")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        let recipe = ModRecipe(
+                            id: UUID(),
+                            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                            detail: detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "\(actions.count) bước tự động"
+                                : detail.trimmingCharacters(in: .whitespacesAndNewlines),
+                            icon: "wand.and.stars",
+                            isBuiltIn: false,
+                            stripLocalizations: stripLproj,
+                            syncPlugInsBundleID: syncPlugIns,
+                            actions: actions,
+                            createdAt: Date()
+                        )
+                        recipeStore.saveRecipe(recipe)
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (actions.isEmpty && !stripLproj && !syncPlugIns))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Minimalist UI: Workspace Live Diff Viewer
+struct IPADiffViewer: View {
+    let store: IPAWorkspaceStore
+    @State private var report: IPAWorkspaceDiffReport?
+    @State private var isLoading = true
+
+    var body: some View {
+        List {
+            if isLoading {
+                ProgressView("Đang so sánh với bản gốc lúc nhập...")
+            } else if let rep = report {
+                if rep.totalChanges == 0 {
+                    ContentUnavailableView(
+                        "Chưa có thay đổi nào",
+                        systemImage: "checkmark.seal",
+                        description: Text("Gói IPA hiện tại giống hệt bản gốc lúc bạn mới giải nén.")
+                    )
+                } else {
+                    if !rep.plistDiffs.isEmpty {
+                        Section("Thay đổi Info.plist (\(rep.plistDiffs.count) khóa)") {
+                            ForEach(rep.plistDiffs) { item in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.key)
+                                        .font(.caption.weight(.bold).monospaced())
+                                    if let old = item.oldValue {
+                                        Text("- \(old)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(Color.red)
+                                    }
+                                    if let new = item.newValue {
+                                        Text("+ \(new)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(Color.green)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+
+                    if !rep.addedFiles.isEmpty {
+                        Section("Tệp đã thêm mới (\(rep.addedFiles.count))") {
+                            ForEach(rep.addedFiles.prefix(80), id: \.self) { path in
+                                Text("+ \(path)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(Color.green)
+                            }
+                        }
+                    }
+
+                    if !rep.modifiedFiles.isEmpty {
+                        Section("Tệp đã chỉnh sửa (\(rep.modifiedFiles.count))") {
+                            ForEach(rep.modifiedFiles.prefix(80), id: \.self) { path in
+                                Text("~ \(path)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(Color.orange)
+                            }
+                        }
+                    }
+
+                    if !rep.deletedFiles.isEmpty {
+                        Section("Tệp đã xóa (\(rep.deletedFiles.count))") {
+                            ForEach(rep.deletedFiles.prefix(80), id: \.self) { path in
+                                Text("- \(path)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(Color.red)
+                            }
+                        }
+                    }
+                }
+            } else {
+                ContentUnavailableView(
+                    "Chưa có mốc so sánh gốc",
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text("Bấm nút bên dưới để chụp mốc trạng thái hiện tại làm bản gốc so sánh.")
+                )
+            }
+        }
+        .navigationTitle("So sánh thay đổi (Diff)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Đặt lại mốc") {
+                    guard let sum = store.summary else { return }
+                    let appURL = sum.appBundleURL
+                    let wsRoot = sum.workspaceRoot
+                    Task {
+                        await Task.detached(priority: .userInitiated) {
+                            IPADiffEngine.captureBaseline(appBundleURL: appURL, workspaceRoot: wsRoot)
+                        }.value
+                        await compute()
+                        Haptics.light()
+                        store.showToast("Đã cập nhật mốc so sánh hiện tại")
+                    }
+                }
+            }
+        }
+        .task {
+            await compute()
+        }
+    }
+
+    private func compute() async {
+        guard let sum = store.summary else {
+            isLoading = false
+            return
+        }
+        isLoading = true
+        let appURL = sum.appBundleURL
+        let wsRoot = sum.workspaceRoot
+        let res = await Task.detached(priority: .userInitiated) {
+            IPADiffEngine.computeDiff(appBundleURL: appURL, workspaceRoot: wsRoot)
+        }.value
+        report = res
+        isLoading = false
+    }
+}
+
+// MARK: - Minimalist UI: Full-IPA Content Grep View
+struct IPAContentGrepView: View {
+    let store: IPAWorkspaceStore
+
+    @State private var queryText = ""
+    @State private var caseSensitive = false
+    @State private var matches: [ContentGrepMatch] = []
+    @State private var isSearching = false
+    @State private var hasSearched = false
+
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 8) {
+                    TextField("Tìm chuỗi bên trong mọi tệp text/plist/json...", text: $queryText)
+                        .font(.subheadline.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { runGrep() }
+
+                    Button(isSearching ? "..." : "Tìm") {
+                        runGrep()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                    .disabled(isSearching || queryText.trimmingCharacters(in: .whitespaces).count < 2)
+                }
+                Toggle("Phân biệt hoa / thường", isOn: $caseSensitive)
+            }
+
+            if isSearching {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Đang quét nội dung các tệp trong .app...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if hasSearched && matches.isEmpty {
+                ContentUnavailableView(
+                    "Không tìm thấy",
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text("Không có tệp text/plist/json nào chứa chuỗi \"\(queryText)\".")
+                )
+            } else if !matches.isEmpty {
+                Section("Tìm thấy \(matches.count) vị trí") {
+                    ForEach(matches) { m in
+                        NavigationLink {
+                            FileDetailEditorView(
+                                node: IPAFileNode(
+                                    url: m.fileURL,
+                                    name: m.fileName,
+                                    relativePath: m.relativePath,
+                                    isDirectory: false,
+                                    sizeBytes: m.fileSizeBytes
+                                ),
+                                store: store
+                            )
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(m.relativePath)
+                                        .font(.caption.weight(.semibold).monospaced())
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("Dòng \(m.lineNumber)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tint)
+                                }
+                                Text(m.snippet)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Tìm nội dung trong IPA")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func runGrep() {
+        guard let sum = store.summary else { return }
+        let q = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else { return }
+        isSearching = true
+        hasSearched = true
+        let appURL = sum.appBundleURL
+        let cs = caseSensitive
+
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                IPAContentGrepEngine.grep(in: appURL, query: q, caseSensitive: cs)
+            }.value
+            matches = found
+            isSearching = false
+            Haptics.light()
+        }
+    }
+}
+
+// MARK: - Minimalist UI: Localization (.strings) Visual Editor
+struct StringsFileEditorView: View {
+    let fileURL: URL
+    let store: IPAWorkspaceStore
+
+    @State private var entries: [StringsEntryItem] = []
+    @State private var searchText = ""
+    @State private var isLoading = true
+    @State private var hasChanges = false
+    @State private var editingItem: StringsEntryItem?
+    @State private var editValueText = ""
+    @State private var showAddKeyAlert = false
+    @State private var newKeyText = ""
+    @State private var newValText = ""
+
+    private var displayed: [StringsEntryItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return entries }
+        return entries.filter {
+            $0.key.localizedCaseInsensitiveContains(q) || $0.value.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        List {
+            if isLoading {
+                ProgressView("Đang đọc tệp ngôn ngữ...")
+            } else if displayed.isEmpty {
+                ContentUnavailableView(
+                    "Không có chuỗi nào",
+                    systemImage: "character.book.closed",
+                    description: Text("Tệp trống hoặc không khớp từ khóa tìm kiếm.")
+                )
+            } else {
+                Section("\(displayed.count) chuỗi bản dịch") {
+                    ForEach(displayed) { item in
+                        Button {
+                            editingItem = item
+                            editValueText = item.value
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.key)
+                                    .font(.caption.weight(.semibold).monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text(item.value)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(3)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .onDelete { offsets in
+                        let toDelete = offsets.map { displayed[$0].id }
+                        entries.removeAll { toDelete.contains($0.id) }
+                        hasChanges = true
+                        Haptics.light()
+                    }
+                }
+            }
+        }
+        .navigationTitle("Dịch: \(fileURL.lastPathComponent)")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Tìm key hoặc chữ hiển thị...")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    newKeyText = ""
+                    newValText = ""
+                    showAddKeyAlert = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Lưu") { saveAll() }
+                    .disabled(!hasChanges)
+            }
+        }
+        .alert("Sửa bản dịch", isPresented: Binding(
+            get: { editingItem != nil },
+            set: { if !$0 { editingItem = nil } }
+        )) {
+            TextField("Nội dung hiển thị", text: $editValueText)
+            Button("Cập nhật") {
+                if let item = editingItem, let idx = entries.firstIndex(where: { $0.id == item.id }) {
+                    entries[idx].value = editValueText
+                    hasChanges = true
+                    Haptics.light()
+                }
+                editingItem = nil
+            }
+            Button("Hủy", role: .cancel) { editingItem = nil }
+        } message: {
+            Text(editingItem?.key ?? "")
+        }
+        .alert("Thêm chuỗi mới", isPresented: $showAddKeyAlert) {
+            TextField("Key", text: $newKeyText)
+                .textInputAutocapitalization(.never)
+            TextField("Giá trị hiển thị", text: $newValText)
+            Button("Thêm") {
+                let k = newKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty else { return }
+                entries.insert(StringsEntryItem(key: k, value: newValText), at: 0)
+                hasChanges = true
+                Haptics.light()
+            }
+            Button("Hủy", role: .cancel) {}
+        }
+        .task {
+            let url = fileURL
+            let loaded = (try? await Task.detached(priority: .userInitiated) {
+                try StringsFileCodec.load(url: url)
+            }.value) ?? []
+            entries = loaded
+            isLoading = false
+        }
+    }
+
+    private func saveAll() {
+        let target = fileURL
+        let list = entries
+        let backupDir = store.undoBackupDir
+        let label = "Sửa bản dịch \(fileURL.lastPathComponent)"
+
+        Task {
+            do {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: label, for: [target], rootBackupDir: backupDir)
+                    try StringsFileCodec.save(list, to: target)
+                    return s
+                }.value
+                store.pushUndoStep(step)
+                hasChanges = false
+                store.changeLog.insert("✓ \(label)", at: 0)
+                Haptics.success()
+                store.showToast("Đã lưu \(fileURL.lastPathComponent)")
+            } catch {
+                Haptics.error()
+                store.alertMessage = "Lỗi lưu .strings: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// ============================================================================
+// TUEEHUB IPA STUDIO v8.0 — MODULE G: APP ICON COMPOSER, EXPORTED IPA INSPECTOR
+// & RE-INSTALLER, INTERACTIVE DYLIB MANAGER & AI PROMPT LIBRARY
+// ============================================================================
+
+// MARK: - App Icon Composer Engine (Cắt vuông, thêm nhãn Clone/Badge & áp hàng loạt)
+enum AppIconBadgePosition: String, CaseIterable, Identifiable, Sendable {
+    case bottomRight = "Góc phải dưới"
+    case bottomBanner = "Dải đáy"
+    case topRight = "Góc phải trên"
+    case none = "Không nhãn"
+
+    var id: String { rawValue }
+}
+
+enum AppIconComposer {
+    static func renderCompositeIcon(
+        baseImage: UIImage,
+        sizePx: CGFloat = 1024,
+        badgeText: String,
+        badgePosition: AppIconBadgePosition,
+        badgeColor: UIColor,
+        paddingRatio: CGFloat = 0,
+        backgroundColor: UIColor = .black
+    ) -> UIImage {
+        let targetSize = CGSize(width: sizePx, height: sizePx)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            backgroundColor.setFill()
+            cg.fill(CGRect(origin: .zero, size: targetSize))
+
+            let inset = sizePx * max(0, min(paddingRatio, 0.25))
+            let drawArea = CGRect(
+                x: inset,
+                y: inset,
+                width: sizePx - inset * 2,
+                height: sizePx - inset * 2
+            )
+
+            // Aspect-fill center crop
+            let srcW = max(1, baseImage.size.width * baseImage.scale)
+            let srcH = max(1, baseImage.size.height * baseImage.scale)
+            let scale = max(drawArea.width / srcW, drawArea.height / srcH)
+            let scaledW = srcW * scale
+            let scaledH = srcH * scale
+            let imgRect = CGRect(
+                x: drawArea.midX - scaledW / 2,
+                y: drawArea.midY - scaledH / 2,
+                width: scaledW,
+                height: scaledH
+            )
+
+            cg.saveGState()
+            cg.clip(to: drawArea)
+            baseImage.draw(in: imgRect)
+            cg.restoreGState()
+
+            let cleanBadge = badgeText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanBadge.isEmpty, badgePosition != .none else { return }
+
+            let fontSize: CGFloat = badgePosition == .bottomBanner ? (sizePx * 0.13) : (sizePx * 0.145)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .heavy),
+                .foregroundColor: UIColor.white
+            ]
+            let attrStr = NSAttributedString(string: cleanBadge, attributes: attrs)
+            let textSize = attrStr.size()
+
+            switch badgePosition {
+            case .bottomBanner:
+                let bannerH = max(textSize.height + sizePx * 0.07, sizePx * 0.22)
+                let bannerRect = CGRect(x: 0, y: sizePx - bannerH, width: sizePx, height: bannerH)
+                badgeColor.withAlphaComponent(0.92).setFill()
+                cg.fill(bannerRect)
+                let textOrigin = CGPoint(
+                    x: (sizePx - textSize.width) / 2,
+                    y: bannerRect.minY + (bannerH - textSize.height) / 2
+                )
+                attrStr.draw(at: textOrigin)
+
+            case .bottomRight, .topRight:
+                let pillPadX = sizePx * 0.06
+                let pillPadY = sizePx * 0.03
+                let pillW = min(sizePx * 0.84, textSize.width + pillPadX * 2)
+                let pillH = textSize.height + pillPadY * 2
+                let margin = sizePx * 0.06
+                let pillX = sizePx - pillW - margin
+                let pillY = badgePosition == .topRight ? margin : (sizePx - pillH - margin)
+                let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+                let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH / 2)
+
+                cg.saveGState()
+                cg.setShadow(offset: CGSize(width: 0, height: sizePx * 0.01), blur: sizePx * 0.03, color: UIColor.black.withAlphaComponent(0.4).cgColor)
+                badgeColor.setFill()
+                pillPath.fill()
+                cg.restoreGState()
+
+                let textOrigin = CGPoint(
+                    x: pillRect.minX + (pillW - textSize.width) / 2,
+                    y: pillRect.minY + (pillH - textSize.height) / 2
+                )
+                attrStr.draw(at: textOrigin)
+
+            case .none:
+                break
+            }
+        }
+    }
+}
+
+struct AppIconStudioView: View {
+    let store: IPAWorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var baseImage: UIImage?
+    @State private var badgeText = "CLONE"
+    @State private var badgePosition: AppIconBadgePosition = .bottomBanner
+    @State private var selectedColorIndex = 0
+    @State private var paddingRatio: Double = 0
+    @State private var isApplying = false
+
+    private let palette: [(name: String, ui: UIColor, color: Color)] = [
+        ("Xanh dương", .systemBlue, .blue),
+        ("Đỏ", .systemRed, .red),
+        ("Tím", .systemPurple, .purple),
+        ("Xanh lá", .systemGreen, .green),
+        ("Cam", .systemOrange, .orange),
+        ("Đen", .black, .black)
+    ]
+
+    private var previewImage: UIImage? {
+        guard let src = baseImage ?? store.appIconImage else { return nil }
+        return AppIconComposer.renderCompositeIcon(
+            baseImage: src,
+            sizePx: 360,
+            badgeText: badgeText,
+            badgePosition: badgePosition,
+            badgeColor: palette[selectedColorIndex].ui,
+            paddingRatio: CGFloat(paddingRatio)
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(spacing: 12) {
+                    if let img = previewImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 128, height: 128)
+                            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
+                            }
+                    } else {
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .fill(Color(uiColor: .tertiarySystemFill))
+                            .frame(width: 128, height: 128)
+                            .overlay {
+                                Image(systemName: "app.dashed")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.secondary)
+                            }
+                    }
+
+                    Button {
+                        Haptics.light()
+                        NativeFilePicker.shared.pick(types: [.image, .png, .jpeg]) { urls in
+                            if let first = urls.first, let data = try? Data(contentsOf: first), let ui = UIImage(data: data) {
+                                baseImage = ui
+                                Haptics.light()
+                            }
+                        }
+                    } label: {
+                        Label("Chọn ảnh gốc khác từ Tệp", systemImage: "photo")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+            }
+
+            Section("Tùy chỉnh nhãn App Icon (phân biệt bản Clone)") {
+                Picker("Vị trí nhãn", selection: $badgePosition) {
+                    ForEach(AppIconBadgePosition.allCases) { pos in
+                        Text(pos.rawValue).tag(pos)
+                    }
+                }
+
+                if badgePosition != .none {
+                    TextField("Chữ trên nhãn (vd: CLONE, VIP, v2)", text: $badgeText)
+                        .font(.subheadline.weight(.semibold))
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(palette.enumerated()), id: \.offset) { idx, item in
+                                Button {
+                                    selectedColorIndex = idx
+                                    Haptics.selection()
+                                } label: {
+                                    Circle()
+                                        .fill(item.color)
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            if selectedColorIndex == idx {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption2.bold())
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .frame(height: 36)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Viền đệm: \(Int(paddingRatio * 100))%")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Slider(value: $paddingRatio, in: 0...0.2, step: 0.02)
+                }
+            }
+
+            Section {
+                Button {
+                    applyRenderedIcon()
+                } label: {
+                    HStack {
+                        if isApplying { ProgressView().tint(.white).controlSize(.small) }
+                        Text(isApplying ? "Đang thay toàn bộ AppIcon..." : "Áp dụng Icon này vào IPA")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.blue)
+                .disabled(previewImage == nil || isApplying || store.summary == nil)
+            }
+        }
+        .navigationTitle("Thiết kế App Icon")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func applyRenderedIcon() {
+        guard let src = baseImage ?? store.appIconImage else { return }
+        isApplying = true
+        let rendered = AppIconComposer.renderCompositeIcon(
+            baseImage: src,
+            sizePx: 1024,
+            badgeText: badgeText,
+            badgePosition: badgePosition,
+            badgeColor: palette[selectedColorIndex].ui,
+            paddingRatio: CGFloat(paddingRatio)
+        )
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("custom_icon_\(UUID().uuidString).png")
+        if let png = rendered.pngData() {
+            try? png.write(to: tempURL, options: .atomic)
+            store.replaceAppIconsBatch(with: tempURL)
+            isApplying = false
+            dismiss()
+        } else {
+            isApplying = false
+            store.showToast("Không xuất được ảnh PNG", isError: true)
+        }
+    }
+}
+
+// MARK: - Quick IPA Archive Metadata Inspector (No full extraction needed)
+struct ExportedIPAMetadata: Sendable {
+    let displayName: String
+    let bundleID: String
+    let version: String
+    let minOS: String
+    let entryCount: Int
+    let hasEmbeddedProvision: Bool
+    let sha256Short: String
+}
+
+enum QuickIPAInspector {
+    static func inspect(ipaURL: URL) -> ExportedIPAMetadata? {
+        guard let list = try? ZIPArchive.listEntries(zipURL: ipaURL, maxEntries: 4000) else { return nil }
+        let infoEntryPath = list.first(where: {
+            let comps = $0.path.split(separator: "/")
+            return comps.count == 3 && comps[0] == "Payload" && comps[1].hasSuffix(".app") && comps[2] == "Info.plist"
+        })?.path
+
+        let hasProv = list.contains(where: {
+            let comps = $0.path.split(separator: "/")
+            return comps.count == 3 && comps[0] == "Payload" && comps[1].hasSuffix(".app") && comps[2] == "embedded.mobileprovision"
+        })
+
+        var name = ipaURL.deletingPathExtension().lastPathComponent
+        var bid = "unknown"
+        var ver = "1.0"
+        var minOS = "N/A"
+
+        if let infoPath = infoEntryPath,
+           let extracted = try? ZIPArchive.readEntriesData(zipURL: ipaURL, matching: { $0 == infoPath }, maxTotalBytes: 2_000_000),
+           let plistData = extracted[infoPath],
+           let dict = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] {
+            name = (dict["CFBundleDisplayName"] as? String) ?? (dict["CFBundleName"] as? String) ?? name
+            bid = (dict["CFBundleIdentifier"] as? String) ?? bid
+            ver = (dict["CFBundleShortVersionString"] as? String) ?? ver
+            minOS = (dict["MinimumOSVersion"] as? String) ?? minOS
+        }
+
+        var sha = "N/A"
+        if let handle = try? FileHandle(forReadingFrom: ipaURL) {
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                let chunk = (try? handle.read(upToCount: 1_048_576)) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            sha = hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+
+        return ExportedIPAMetadata(
+            displayName: name,
+            bundleID: bid,
+            version: ver,
+            minOS: minOS,
+            entryCount: list.count,
+            hasEmbeddedProvision: hasProv,
+            sha256Short: sha
+        )
+    }
+}
+
+struct ExportedIPADetailSheet: View {
+    let item: ExportedIPAItem
+    let store: IPAWorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var meta: ExportedIPAMetadata?
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isLoading {
+                    ProgressView("Đang đọc thông tin gói .ipa...")
+                } else if let m = meta {
+                    Section("Thông tin gói .IPA") {
+                        LabeledContent("Tên hiển thị", value: m.displayName)
+                        LabeledContent("Bundle ID", value: m.bundleID)
+                        LabeledContent("Phiên bản", value: "v\(m.version)")
+                        LabeledContent("Min iOS", value: m.minOS)
+                        LabeledContent("Dung lượng", value: item.formattedSize)
+                        LabeledContent("Số tệp bên trong", value: "\(m.entryCount)")
+                        LabeledContent("Chứng chỉ nhúng", value: m.hasEmbeddedProvision ? "Có .mobileprovision" : "Chưa nhúng")
+                        LabeledContent("SHA-256", value: m.sha256Short)
+                    }
+
+                    Section("Thao tác nhanh") {
+                        Button {
+                            dismiss()
+                            store.reinstallExportedIPA(item, metadata: m)
+                        } label: {
+                            Label("Cài thẳng lại về iPhone (OTA)", systemImage: "arrow.down.app.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(Color.blue)
+
+                        Button {
+                            dismiss()
+                            store.importIPA(from: item.url)
+                        } label: {
+                            Label("Mở lại vào Workspace để sửa tiếp", systemImage: "folder.badge.gearshape")
+                        }
+
+                        Button {
+                            Haptics.light()
+                            NativeShareHelper.share(url: item.url)
+                        } label: {
+                            Label("Chia sẻ tệp .IPA", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                } else {
+                    ContentUnavailableView(
+                        "Không đọc được file .IPA",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text("Tệp có thể đã bị xóa hoặc bị hỏng.")
+                    )
+                }
+            }
+            .navigationTitle(item.fileName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+            .task {
+                let url = item.url
+                let res = await Task.detached(priority: .userInitiated) {
+                    QuickIPAInspector.inspect(ipaURL: url)
+                }.value
+                meta = res
+                isLoading = false
+            }
+        }
+    }
+}
+
+// MARK: - Interactive Mach-O Dylib Manager (Rewrite Path & Remove LC_LOAD_DYLIB with Undo)
+struct InteractiveDylibListView: View {
+    let store: IPAWorkspaceStore
+    let machO: MachOInfo
+
+    @State private var rewritingPath: String?
+    @State private var newPathInput = ""
+
+    private var currentMachO: MachOInfo {
+        store.summary?.machO ?? machO
+    }
+
+    var body: some View {
+        List {
+            Section {
+                if currentMachO.injectedDylibs.isEmpty {
+                    Text("Không phát hiện dylib tùy chỉnh / tweak nào.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(currentMachO.injectedDylibs, id: \.self) { path in
+                        Text(path)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .contextMenu {
+                                Button {
+                                    rewritingPath = path
+                                    newPathInput = path
+                                } label: {
+                                    Label("Đổi đường dẫn LC_LOAD_DYLIB", systemImage: "pencil")
+                                }
+                                Button {
+                                    UIPasteboard.general.string = path
+                                    Haptics.light()
+                                    store.showToast("Đã sao chép đường dẫn")
+                                } label: {
+                                    Label("Sao chép đường dẫn", systemImage: "doc.on.doc")
+                                }
+                                Button(role: .destructive) {
+                                    store.removeDylibLoadCommandFromMainBinary(path: path)
+                                } label: {
+                                    Label("Gỡ lệnh load khỏi Mach-O", systemImage: "trash")
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    store.removeDylibLoadCommandFromMainBinary(path: path)
+                                } label: {
+                                    Label("Gỡ load", systemImage: "trash")
+                                }
+                                Button {
+                                    rewritingPath = path
+                                    newPathInput = path
+                                } label: {
+                                    Label("Đổi đường dẫn", systemImage: "pencil")
+                                }
+                                .tint(.orange)
+                            }
+                    }
+                }
+            } header: {
+                Text("Dylib / Tweak nhúng trong gói (\(currentMachO.injectedDylibs.count))")
+            } footer: {
+                Text("Vuốt sang trái hoặc giữ lâu vào một dylib để đổi đường dẫn (vd: sang @rpath) hoặc gỡ bỏ lệnh load khỏi header Mach-O (có hỗ trợ Hoàn tác).")
+            }
+
+            if !currentMachO.rpaths.isEmpty {
+                Section("LC_RPATH") {
+                    ForEach(currentMachO.rpaths, id: \.self) { r in
+                        Text(r).font(.caption.monospaced())
+                    }
+                }
+            }
+
+            Section("Toàn bộ thư viện liên kết (\(currentMachO.linkedDylibs.count))") {
+                ForEach(currentMachO.linkedDylibs, id: \.self) { path in
+                    Text(path)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .contextMenu {
+                            Button {
+                                rewritingPath = path
+                                newPathInput = path
+                            } label: {
+                                Label("Đổi đường dẫn", systemImage: "pencil")
+                            }
+                            Button {
+                                UIPasteboard.general.string = path
+                                Haptics.light()
+                                store.showToast("Đã copy")
+                            } label: {
+                                Label("Sao chép", systemImage: "doc.on.doc")
+                            }
+                        }
+                }
+            }
+        }
+        .navigationTitle("Mach-O Dylibs")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("Đổi đường dẫn Dylib trong Mach-O", isPresented: Binding(
+            get: { rewritingPath != nil },
+            set: { if !$0 { rewritingPath = nil } }
+        )) {
+            TextField("@executable_path/Frameworks/...", text: $newPathInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Cập nhật") {
+                if let old = rewritingPath {
+                    store.rewriteDylibLoadPathInMainBinary(oldPath: old, newPath: newPathInput)
+                }
+                rewritingPath = nil
+            }
+            Button("Hủy", role: .cancel) { rewritingPath = nil }
+        } message: {
+            Text(rewritingPath ?? "")
+        }
+    }
+}
+
+// MARK: - AI Studio Prompt Library & Role Presets (Clean Sheet, Zero Clutter)
+struct AIPromptTemplate: Identifiable, Sendable {
+    let id: String
+    let category: String
+    let title: String
+    let icon: String
+    let prompt: String
+
+    static let library: [AIPromptTemplate] = [
+        AIPromptTemplate(
+            id: "ipa_sideload_audit",
+            category: "Mod & Sideload IPA",
+            title: "Tối ưu toàn diện cho Free Apple ID",
+            icon: "wand.and.stars",
+            prompt: "Phân tích IPA đang mở và tạo đúng 1 khối ipa_patch tối ưu hoàn chỉnh để cài bằng chứng chỉ cá nhân / Free Apple ID: xóa PlugIns, Watch, _CodeSignature, bật UIFileSharingEnabled và gỡ giới hạn thiết bị."
+        ),
+        AIPromptTemplate(
+            id: "ipa_clone_full",
+            category: "Mod & Sideload IPA",
+            title: "Nhân bản App + Đồng bộ PlugIns",
+            icon: "doc.on.doc",
+            prompt: "Tạo gói ipa_patch nhân bản ứng dụng hiện tại (.clone ở CFBundleIdentifier, thêm Clone vào tên hiển thị) và kèm bước sync_plugins_bundle_id để không xung đột extension."
+        ),
+        AIPromptTemplate(
+            id: "ipa_jb_bypass_analysis",
+            category: "Reverse Engineering",
+            title: "Phân tích cơ chế chống Jailbreak",
+            icon: "exclamationmark.shield",
+            prompt: "Dựa trên thông tin Mach-O, dylib nhúng và các chuỗi URL/Entitlements của IPA hiện tại, chỉ ra khả năng app có kiểm tra Jailbreak hay không và gợi ý hướng phân tích/kiểm tra an toàn."
+        ),
+        AIPromptTemplate(
+            id: "ipa_privacy_review",
+            category: "Reverse Engineering",
+            title: "Kiểm toán quyền riêng tư & SDK theo dõi",
+            icon: "eye.trianglebadge.exclamationmark",
+            prompt: "Liệt kê toàn bộ quyền nhạy cảm, SDK quảng cáo/theo dõi và các endpoint mạng đáng chú ý trong IPA này, đánh giá mức độ ảnh hưởng đến quyền riêng tư."
+        ),
+        AIPromptTemplate(
+            id: "ipa_tweak_compat",
+            category: "Reverse Engineering",
+            title: "Kiểm tra tương thích Tweak .dylib",
+            icon: "syringe",
+            prompt: "Kiểm tra kiến trúc Mach-O, trạng thái FairPlay, LC_RPATH và các dylib đã nhúng trong IPA để cho biết khi tiêm thêm tweak .dylib cần lưu ý gì tránh crash."
+        ),
+        AIPromptTemplate(
+            id: "swift_debug",
+            category: "Lập trình & Tài liệu",
+            title: "Tìm lỗi & tối ưu mã nguồn đính kèm",
+            icon: "chevron.left.forwardslash.chevron.right",
+            prompt: "Đọc kỹ mã nguồn hoặc tệp log lỗi tôi đính kèm, chỉ rõ nguyên nhân gốc rễ, vị trí dòng lỗi và đưa ra đoạn code đã sửa hoàn chỉnh."
+        ),
+        AIPromptTemplate(
+            id: "doc_summarize",
+            category: "Lập trình & Tài liệu",
+            title: "Tóm tắt sâu tài liệu PDF / DOCX / XLSX",
+            icon: "doc.text.magnifyingglass",
+            prompt: "Tóm tắt cấu trúc chính, các con số quan trọng và danh sách hành động rút ra từ tài liệu tôi đính kèm, trình bày ngắn gọn bằng bảng hoặc gạch đầu dòng."
+        )
+    ]
+}
+
+struct AIPromptLibrarySheet: View {
+    let hasOpenIPA: Bool
+    let onSelectPrompt: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var categories: [String] {
+        ["Mod & Sideload IPA", "Reverse Engineering", "Lập trình & Tài liệu"]
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(categories, id: \.self) { cat in
+                    let items = AIPromptTemplate.library.filter { $0.category == cat }
+                    Section(cat) {
+                        ForEach(items) { item in
+                            Button {
+                                Haptics.light()
+                                onSelectPrompt(item.prompt)
+                                dismiss()
+                            } label: {
+                                HStack(alignment: .top, spacing: 12) {
+                                    Image(systemName: item.icon)
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.tint)
+                                        .frame(width: 24)
+                                        .padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(item.prompt)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .disabled(!hasOpenIPA && cat != "Lập trình & Tài liệu")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Thư viện lệnh AI")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+    }
+}
+// === HOÀN TẤT TUEEHUB IPA STUDIO v8.0 FULL EDITION ===
