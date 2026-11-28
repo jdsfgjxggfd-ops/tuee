@@ -18,6 +18,8 @@ import PhotosUI
 import Network
 #if canImport(ZsignSwift)
 import ZsignSwift
+#elseif canImport(Zsign)
+import Zsign
 #endif
 
 // MARK: - Keychain Secure Storage (API Keys & Certificate Passwords — No Plain-Text)
@@ -412,7 +414,7 @@ enum DirectAppInstaller {
         password: String,
         embedProvision: Bool
     ) async throws {
-        #if canImport(ZsignSwift)
+        #if canImport(ZsignSwift) || canImport(Zsign)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let _ = Zsign.sign(
                 appPath: appBundleURL.path,
@@ -434,7 +436,7 @@ enum DirectAppInstaller {
         throw NSError(
             domain: "DirectAppInstaller",
             code: 501,
-            userInfo: [NSLocalizedDescriptionKey: "Bản build này chưa gắn gói ZsignSwift (khcrysalis/Zsign-Package, nhánh package) trong project.yml. Hãy thêm gói vào project.yml rồi build lại."]
+            userInfo: [NSLocalizedDescriptionKey: "Bản build này chưa gắn gói Zsign (khcrysalis/Zsign-Package, nhánh package) trong project.yml. Hãy thêm gói vào project.yml rồi build lại."]
         )
         #endif
     }
