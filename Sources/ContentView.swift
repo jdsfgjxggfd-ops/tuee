@@ -148,8 +148,8 @@ enum Haptics {
     }
 }
 
-// MARK: - Attachment Models
-enum AttachmentKind: String, Sendable {
+// MARK: - Attachment Models (v6.5)
+enum AttachmentKind: String, Codable, Sendable {
     case image
     case pdf
     case text
@@ -172,6 +172,12 @@ struct ChatAttachment: Identifiable, Hashable, Sendable {
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    var estimatedTokens: Int {
+        if kind == .image { return 260 }
+        guard let text = extractedText, !text.isEmpty else { return 20 }
+        return max(1, text.count / 4)
     }
 
     var systemImage: String {
@@ -203,7 +209,7 @@ struct ChatAttachment: Identifiable, Hashable, Sendable {
         return String(ext.uppercased().prefix(5))
     }
 
-    /// Mô tả ngắn (đã bỏ phần chi tiết trong ngoặc) dùng cho thẻ đính kèm, VD "PDF 8 trang"
+    /// Mô tả ngắn (đã bỏ phần chi tiết trong ngoặc) dùng cho thẻ đính kèm
     var shortNote: String {
         let head = summaryNote.components(separatedBy: " (").first ?? summaryNote
         return head.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -235,10 +241,10 @@ enum AttachmentError: LocalizedError, Sendable {
     }
 }
 
-// MARK: - Async Multi-Format File Processor
+// MARK: - Async Multi-Format File Processor (v6.5)
 enum AttachmentProcessor {
     static let maxFileSizeBytes: Int64 = 25 * 1024 * 1024 // 25 MB
-    static let maxExtractedChars: Int = 45_000
+    static let maxExtractedChars: Int = 48_000
     static let maxZIPUnpackedBytes: Int = 12 * 1024 * 1024 // Chống zip-bomb
 
     private static let imageExtensions: Set<String> = [
@@ -261,6 +267,44 @@ enum AttachmentProcessor {
             .appendingPathComponent("TueeHubChatAttachments", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// Tự dọn tệp tạm cũ hơn `olderThanHours` giờ để tiết kiệm bộ nhớ thiết bị
+    static func cleanupOldCache(olderThanHours: Double = 48) {
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let dir = cacheDirectory
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-olderThanHours * 3600)
+            for file in files {
+                if let modDate = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                   modDate < cutoff {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    static func cacheSizeBytes() -> Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return 0 }
+        return files.reduce(0) { sum, url in
+            sum + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    static func clearAllCache() {
+        let fm = FileManager.default
+        let dir = cacheDirectory
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files { try? fm.removeItem(at: f) }
+        }
     }
 
     static func process(
@@ -293,7 +337,6 @@ enum AttachmentProcessor {
                 throw AttachmentError.fileTooLarge(name: fileName, limitMB: Int(maxFileSizeBytes / (1024 * 1024)))
             }
 
-            // Copy vào vùng nhớ tạm để QuickLook và đọc bất đồng bộ luôn an toàn
             let id = UUID()
             let safeDest = cacheDirectory.appendingPathComponent("\(id.uuidString)_\(fileName)")
             if fm.fileExists(atPath: safeDest.path) {
@@ -318,7 +361,7 @@ enum AttachmentProcessor {
                 }
                 onProgress?(0.65, "Đang tối ưu kích thước ảnh...")
                 let resizedJPEG = downscaleToJPEG(image: image, maxSide: 1600, quality: 0.78)
-                let thumbJPEG = downscaleToJPEG(image: image, maxSide: 160, quality: 0.72)
+                let thumbJPEG = downscaleToJPEG(image: image, maxSide: 180, quality: 0.75)
                 onProgress?(1.0, "Hoàn tất ảnh")
                 let pxW = Int(image.size.width * image.scale)
                 let pxH = Int(image.size.height * image.scale)
@@ -431,14 +474,10 @@ enum AttachmentProcessor {
                 onProgress?(0.45, "Đang giải nén cấu trúc \(ext.uppercased())...")
                 let extracted: String
                 switch ext {
-                case "docx":
-                    extracted = try extractDOCX(from: safeDest)
-                case "xlsx":
-                    extracted = try extractXLSX(from: safeDest)
-                case "pptx":
-                    extracted = try extractPPTX(from: safeDest)
-                default:
-                    extracted = ""
+                case "docx": extracted = try extractDOCX(from: safeDest)
+                case "xlsx": extracted = try extractXLSX(from: safeDest)
+                case "pptx": extracted = try extractPPTX(from: safeDest)
+                default: extracted = ""
                 }
                 let (clipped, wasClipped) = clipText(extracted, limit: maxExtractedChars)
                 onProgress?(1.0, "Hoàn tất \(ext.uppercased())")
@@ -464,7 +503,7 @@ enum AttachmentProcessor {
                 )
             }
 
-            // 5. Legacy Office (.doc, .xls, .ppt) — báo rõ chưa hỗ trợ
+            // 5. Legacy Office (.doc, .xls, .ppt)
             if legacyOfficeExtensions.contains(ext) {
                 throw AttachmentError.unsupportedFormat(
                     name: fileName,
@@ -492,7 +531,7 @@ enum AttachmentProcessor {
                 )
             }
 
-            // 7. Thử đọc heuristic nếu là file text không có đuôi chuẩn
+            // 7. Heuristic văn bản UTF-8 không có đuôi chuẩn
             let sampleHandle = try FileHandle(forReadingFrom: safeDest)
             defer { try? sampleHandle.close() }
             let probe = (try? sampleHandle.read(upToCount: 4096)) ?? Data()
@@ -521,8 +560,7 @@ enum AttachmentProcessor {
         }.value
     }
 
-    /// Xử lý ảnh thô (Data) từ PhotosPicker / kéo thả: giải mã, resize, tạo thumbnail và ghi cache
-    /// hoàn toàn trong `Task.detached` — chỉ truyền `Data` (Sendable) xuyên ranh giới luồng, không truyền `UIImage`.
+    /// Xử lý ảnh thô (Data) từ PhotosPicker / Clipboard / kéo thả hoàn toàn ngoài Main Thread
     static func processImageData(_ data: Data, suggestedName: String = "Photo.jpg") async throws -> ChatAttachment {
         try await Task.detached(priority: .userInitiated) {
             if Int64(data.count) > maxFileSizeBytes {
@@ -536,7 +574,7 @@ enum AttachmentProcessor {
 
             let id = UUID()
             let jpeg = downscaleToJPEG(image: image, maxSide: 1600, quality: 0.78)
-            let thumb = downscaleToJPEG(image: image, maxSide: 160, quality: 0.72)
+            let thumb = downscaleToJPEG(image: image, maxSide: 180, quality: 0.75)
             guard !jpeg.isEmpty else {
                 throw AttachmentError.unreadable(name: suggestedName, reason: "Không mã hóa được ảnh JPEG.")
             }
@@ -561,8 +599,31 @@ enum AttachmentProcessor {
         }.value
     }
 
-    /// Giữ API cũ cho ảnh `UIImage` (kéo thả...). `UIImage` được mã hóa thành `Data` ngay tại Main Actor
-    /// rồi mới đẩy xuống `processImageData`, nên không có `UIImage` nào đi xuyên `Task.detached`.
+    /// Chuyển đoạn văn bản/log/code dán từ Clipboard thành tệp đính kèm gọn gàng
+    static func processPastedText(_ text: String, suggestedName: String = "Clipboard.txt") async throws -> ChatAttachment {
+        try await Task.detached(priority: .userInitiated) {
+            let id = UUID()
+            let data = Data(text.utf8)
+            let safeDest = cacheDirectory.appendingPathComponent("\(id.uuidString)_\(suggestedName)")
+            try data.write(to: safeDest, options: .atomic)
+
+            let (clipped, wasClipped) = clipText(text, limit: maxExtractedChars)
+            let ext = (suggestedName as NSString).pathExtension.lowercased()
+            return ChatAttachment(
+                id: id,
+                fileName: suggestedName,
+                fileExtension: ext.isEmpty ? "txt" : ext,
+                localURL: safeDest,
+                fileSizeBytes: Int64(data.count),
+                kind: .text,
+                extractedText: clipped,
+                imageJPEGData: nil,
+                imageThumbnailData: nil,
+                summaryNote: wasClipped ? "Clipboard (đã cắt \(maxExtractedChars) ký tự)" : "Clipboard (\(text.count) ký tự)"
+            )
+        }.value
+    }
+
     @MainActor
     static func processImage(_ image: UIImage, suggestedName: String = "Image.jpg") async throws -> ChatAttachment {
         guard let data = image.jpegData(compressionQuality: 0.95) ?? image.pngData() else {
@@ -615,8 +676,7 @@ enum AttachmentProcessor {
         guard let docData = entries["word/document.xml"] else {
             throw AttachmentError.unreadable(name: url.lastPathComponent, reason: "Không tìm thấy word/document.xml bên trong DOCX.")
         }
-        let parser = DOCXTextParser()
-        return parser.parse(data: docData)
+        return DOCXTextParser().parse(data: docData)
     }
 
     private static func extractXLSX(from url: URL) throws -> String {
@@ -665,9 +725,7 @@ enum AttachmentProcessor {
             maxTotalBytes: maxZIPUnpackedBytes
         )
 
-        let slideKeys = entries.keys
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-
+        let slideKeys = entries.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         guard !slideKeys.isEmpty else {
             throw AttachmentError.unreadable(name: url.lastPathComponent, reason: "Không tìm thấy slide nào trong PPTX.")
         }
@@ -693,7 +751,6 @@ enum AttachmentProcessor {
             lines.append("- \(item.path) (\(sizeStr))")
         }
 
-        // Trích thêm tối đa 5 file text nhỏ (< 120KB mỗi file) để AI hiểu nội dung chính
         let readableExts = textExtensions
         var pickedCount = 0
         let smallTexts = try ZIPArchive.readEntriesData(
@@ -719,7 +776,6 @@ enum AttachmentProcessor {
                 }
             }
         }
-
         return lines.joined(separator: "\n")
     }
 }
@@ -739,30 +795,19 @@ private final class DOCXTextParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "t" {
-            insideText = true
-        } else if local == "tab" {
-            result += "\t"
-        } else if local == "br" {
-            result += "\n"
-        }
+        if local == "t" { insideText = true }
+        else if local == "tab" { result += "\t" }
+        else if local == "br" { result += "\n" }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if insideText {
-            result += string
-        }
+        if insideText { result += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "t" {
-            insideText = false
-        } else if local == "p" {
-            if !result.hasSuffix("\n") {
-                result += "\n"
-            }
-        }
+        if local == "t" { insideText = false }
+        else if local == "p", !result.hasSuffix("\n") { result += "\n" }
     }
 }
 
@@ -781,26 +826,18 @@ private final class XLSXSharedStringsParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "si" {
-            currentItem = ""
-        } else if local == "t" {
-            insideT = true
-        }
+        if local == "si" { currentItem = "" }
+        else if local == "t" { insideT = true }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if insideT {
-            currentItem += string
-        }
+        if insideT { currentItem += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "t" {
-            insideT = false
-        } else if local == "si" {
-            strings.append(currentItem)
-        }
+        if local == "t" { insideT = false }
+        else if local == "si" { strings.append(currentItem) }
     }
 }
 
@@ -812,9 +849,7 @@ private final class XLSXSheetParser: NSObject, XMLParserDelegate {
     private var currentValue: String = ""
     private var captureValue = false
 
-    init(sharedStrings: [String]) {
-        self.sharedStrings = sharedStrings
-    }
+    init(sharedStrings: [String]) { self.sharedStrings = sharedStrings }
 
     func parse(data: Data) -> String {
         rows = []
@@ -826,37 +861,29 @@ private final class XLSXSheetParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "row" {
-            currentRowCells = []
-        } else if local == "c" {
+        if local == "row" { currentRowCells = [] }
+        else if local == "c" {
             currentCellType = attributeDict["t"] ?? ""
             currentValue = ""
-        } else if local == "v" || local == "t" {
-            captureValue = true
-        }
+        } else if local == "v" || local == "t" { captureValue = true }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if captureValue {
-            currentValue += string
-        }
+        if captureValue { currentValue += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "v" || local == "t" {
-            captureValue = false
-        } else if local == "c" {
+        if local == "v" || local == "t" { captureValue = false }
+        else if local == "c" {
             let trimmed = currentValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if currentCellType == "s", let idx = Int(trimmed), idx >= 0, idx < sharedStrings.count {
                 currentRowCells.append(sharedStrings[idx])
             } else if !trimmed.isEmpty {
                 currentRowCells.append(trimmed)
             }
-        } else if local == "row" {
-            if !currentRowCells.isEmpty {
-                rows.append(currentRowCells.joined(separator: " | "))
-            }
+        } else if local == "row", !currentRowCells.isEmpty {
+            rows.append(currentRowCells.joined(separator: " | "))
         }
     }
 }
@@ -875,26 +902,17 @@ private final class PPTXSlideParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "t" {
-            insideText = true
-        }
+        if local == "t" { insideText = true }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if insideText {
-            result += string
-        }
+        if insideText { result += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let local = elementName.components(separatedBy: ":").last ?? elementName
-        if local == "t" {
-            insideText = false
-        } else if local == "p" {
-            if !result.hasSuffix("\n") {
-                result += "\n"
-            }
-        }
+        if local == "t" { insideText = false }
+        else if local == "p", !result.hasSuffix("\n") { result += "\n" }
     }
 }
 
@@ -907,1268 +925,23 @@ struct QuickLookItem: Identifiable, Sendable {
 struct QuickLookPreviewSheet: UIViewControllerRepresentable {
     let url: URL
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(url: url)
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
 
     func makeUIViewController(context: Context) -> UINavigationController {
         let controller = QLPreviewController()
         controller.dataSource = context.coordinator
-        let nav = UINavigationController(rootViewController: controller)
-        return nav
+        return UINavigationController(rootViewController: controller)
     }
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
 
     final class Coordinator: NSObject, QLPreviewControllerDataSource {
         private let itemURL: URL
-
-        init(url: URL) {
-            self.itemURL = url
-        }
-
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
-            1
-        }
-
+        init(url: URL) { self.itemURL = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
             itemURL as NSURL
         }
-    }
-}
-
-// MARK: - AI Provider & Config Models
-enum GeminiEndpointMode: String, CaseIterable, Identifiable, Codable, Sendable {
-    case auto = "Tự động"
-    case vertex = "Vertex AI (aiplatform)"
-    case aiStudio = "AI Studio (generativelanguage)"
-
-    var id: String { rawValue }
-}
-
-enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
-    case gemini = "Google Gemini"
-    case openrouter = "OpenRouter (Free / All)"
-    case groq = "Groq (Siêu nhanh)"
-    case openai = "OpenAI"
-    case claude = "Anthropic Claude"
-    case deepseek = "DeepSeek"
-    case grok = "xAI Grok"
-    case custom = "Custom OpenAI API"
-
-    var id: String { rawValue }
-
-    var icon: String {
-        switch self {
-        case .gemini: return "sparkles"
-        case .openrouter: return "network"
-        case .groq: return "bolt.fill"
-        case .openai: return "brain.head.profile"
-        case .claude: return "cpu"
-        case .deepseek: return "magnifyingglass.circle"
-        case .grok: return "flame.fill"
-        case .custom: return "server.rack"
-        }
-    }
-
-    var defaultEndpoint: String {
-        switch self {
-        case .gemini: return "https://aiplatform.googleapis.com/v1/publishers/google/models"
-        case .openrouter: return "https://openrouter.ai/api/v1/chat/completions"
-        case .groq: return "https://api.groq.com/openai/v1/chat/completions"
-        case .openai: return "https://api.openai.com/v1/chat/completions"
-        case .claude: return "https://api.anthropic.com/v1/messages"
-        case .deepseek: return "https://api.deepseek.com/chat/completions"
-        case .grok: return "https://api.x.ai/v1/chat/completions"
-        case .custom: return "https://api.openai.com/v1/chat/completions"
-        }
-    }
-
-    var presetModels: [String] {
-        switch self {
-        case .gemini:
-            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-        case .openrouter:
-            return [
-                "google/gemma-3-27b-it:free",
-                "deepseek/deepseek-r1-0528:free",
-                "meta-llama/llama-3.3-70b-instruct:free",
-                "google/gemini-2.5-flash"
-            ]
-        case .groq:
-            return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
-        case .openai:
-            return ["gpt-4.1-mini", "gpt-4.1", "gpt-4o", "o4-mini"]
-        case .claude:
-            return ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]
-        case .deepseek:
-            return ["deepseek-chat", "deepseek-reasoner"]
-        case .grok:
-            return ["grok-3-mini", "grok-3"]
-        case .custom:
-            return ["gpt-4o", "claude-sonnet-4", "gemini-2.5-flash"]
-        }
-    }
-
-    var keyPlaceholder: String {
-        switch self {
-        case .gemini: return "AIza... hoặc AQ.Ab8RN..."
-        case .openrouter: return "sk-or-v1-..."
-        case .groq: return "gsk_..."
-        case .openai: return "sk-proj-..."
-        case .claude: return "sk-ant-..."
-        case .deepseek: return "sk-..."
-        case .grok: return "xai-..."
-        case .custom: return "Bearer API Key..."
-        }
-    }
-
-    /// Gợi ý nhận diện nhà cung cấp từ prefix khi dán key
-    static func detectProvider(fromKey key: String) -> AIProvider? {
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if k.hasPrefix("sk-or-v1-") { return .openrouter }
-        if k.hasPrefix("sk-ant-") { return .claude }
-        if k.hasPrefix("gsk_") { return .groq }
-        if k.hasPrefix("xai-") { return .grok }
-        if k.hasPrefix("AIza") || k.hasPrefix("AQ.") { return .gemini }
-        if k.hasPrefix("sk-proj-") { return .openai }
-        return nil
-    }
-}
-
-enum AIContextDepth: String, CaseIterable, Identifiable, Sendable {
-    case fast = "Nhanh"
-    case deep = "Sâu"
-
-    var id: String { rawValue }
-}
-
-struct AIImagePayload: Sendable {
-    let mimeType: String
-    let base64: String
-}
-
-struct AIChatTurn: Sendable {
-    let isUser: Bool
-    let text: String
-    let images: [AIImagePayload]
-
-    init(isUser: Bool, text: String, images: [AIImagePayload] = []) {
-        self.isUser = isUser
-        self.text = text
-        self.images = images
-    }
-}
-
-struct ModelScanResult: Sendable {
-    let models: [String]
-    let recommendedFast: String
-    let recommendedDeep: String
-    let endpointNote: String?
-}
-
-struct AIPatchAction: Codable, Identifiable, Sendable {
-    var id: String { "\(type)|\(key ?? "")|\(path ?? "")|\(value ?? "")|\(find ?? "")" }
-    let type: String
-    let key: String?
-    let value: String?
-    let valueType: String?
-    let path: String?
-    let content: String?
-    let find: String?
-    let replace: String?
-    let note: String?
-
-    var displayTitle: String {
-        switch type {
-        case "set_plist": return "Sửa Info.plist: \(key ?? "?") = \(value ?? "")"
-        case "delete_plist": return "Xóa key Info.plist: \(key ?? "?")"
-        case "patch_plist_file": return "Sửa Plist \(path ?? ""): \(key ?? "?") = \(value ?? "")"
-        case "delete_path": return "Xóa tệp/thư mục: \(path ?? "?")"
-        case "write_text_file": return "Ghi tệp: \(path ?? "?")"
-        case "replace_in_file": return "Thay chuỗi trong \(path ?? "?")"
-        default: return note ?? type
-        }
-    }
-}
-
-struct AIPatchEnvelope: Codable, Sendable {
-    let summary: String?
-    let actions: [AIPatchAction]
-}
-
-// MARK: - Stream Chunk Coalescer (~60ms UI Batching)
-actor StreamChunkCoalescer {
-    private(set) var hasReceivedAnyChunk = false
-    private var buffer = ""
-    private var flushTask: Task<Void, Never>?
-    private let intervalNanoseconds: UInt64
-    private let onBatch: @Sendable (String) async -> Void
-
-    init(intervalMilliseconds: UInt64 = 60, onBatch: @escaping @Sendable (String) async -> Void) {
-        self.intervalNanoseconds = intervalMilliseconds * 1_000_000
-        self.onBatch = onBatch
-    }
-
-    func append(_ chunk: String) {
-        guard !chunk.isEmpty else { return }
-        hasReceivedAnyChunk = true
-        buffer += chunk
-        if flushTask == nil {
-            flushTask = Task {
-                try? await Task.sleep(nanoseconds: intervalNanoseconds)
-                await self.flushNow()
-            }
-        }
-    }
-
-    func flushNow() async {
-        flushTask?.cancel()
-        flushTask = nil
-        guard !buffer.isEmpty else { return }
-        let out = buffer
-        buffer = ""
-        await onBatch(out)
-    }
-
-    func clear() {
-        flushTask?.cancel()
-        flushTask = nil
-        buffer = ""
-    }
-}
-
-// MARK: - High-Speed Resilient AI Networking Client (v6)
-enum AIClient {
-    private static let streamSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 180
-        cfg.waitsForConnectivity = false
-        cfg.httpMaximumConnectionsPerHost = 4
-        return URLSession(configuration: cfg)
-    }()
-
-    private static let scanSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 25
-        cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg)
-    }()
-
-    private static let retryDelaysSeconds: [Double] = [1.0, 2.5]
-
-    private static func isRetryable(_ error: Error) -> Bool {
-        if error is CancellationError { return false }
-        let ns = error as NSError
-        if ns.domain == NSURLErrorDomain {
-            let retryableURLCodes: Set<Int> = [
-                NSURLErrorTimedOut,
-                NSURLErrorNetworkConnectionLost,
-                NSURLErrorCannotConnectToHost,
-                NSURLErrorCannotFindHost,
-                NSURLErrorDNSLookupFailed,
-                NSURLErrorNotConnectedToInternet
-            ]
-            return retryableURLCodes.contains(ns.code)
-        }
-        return ns.code == 429 || (500...599).contains(ns.code)
-    }
-
-    private static func sanitizeAlternatingTurns(_ history: [AIChatTurn]) -> [AIChatTurn] {
-        var cleaned: [AIChatTurn] = []
-        for turn in history {
-            let t = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty || !turn.images.isEmpty else { continue }
-            if cleaned.isEmpty && !turn.isUser { continue }
-            if let last = cleaned.last, last.isUser == turn.isUser {
-                let mergedText = [last.text, t].filter { !$0.isEmpty }.joined(separator: "\n\n")
-                cleaned[cleaned.count - 1] = AIChatTurn(
-                    isUser: last.isUser,
-                    text: mergedText,
-                    images: last.images + turn.images
-                )
-            } else {
-                cleaned.append(AIChatTurn(isUser: turn.isUser, text: t, images: turn.images))
-            }
-        }
-        return cleaned
-    }
-
-    /// Gửi yêu cầu AI kèm streaming gom nhịp và retry backoff tối đa 2 lần
-    static func send(
-        provider: AIProvider,
-        model: String,
-        apiKey: String,
-        geminiMode: GeminiEndpointMode,
-        customEndpoint: String,
-        depth: AIContextDepth,
-        useStreaming: Bool,
-        systemPrompt: String,
-        history: [AIChatTurn],
-        onRetryStatus: (@Sendable (Int, Int) async -> Void)? = nil,
-        onBatchChunk: @escaping @Sendable (String) async -> Void
-    ) async throws -> String {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKey.isEmpty else {
-            throw NSError(
-                domain: "AIClient",
-                code: 401,
-                userInfo: [NSLocalizedDescriptionKey: "Chưa gắn API Key cho \(provider.rawValue). Bấm vào nút Model phía trên để dán key."]
-            )
-        }
-
-        let maxRetries = retryDelaysSeconds.count // tối đa 2 lần thử lại (tổng 3 lần)
-        var lastError: Error?
-
-        for attempt in 0...maxRetries {
-            try Task.checkCancellation()
-            let coalescer = StreamChunkCoalescer(intervalMilliseconds: 60, onBatch: onBatchChunk)
-
-            do {
-                let rawSend: () async throws -> String = {
-                    switch provider {
-                    case .gemini:
-                        return try await callGemini(
-                            model: model,
-                            apiKey: cleanKey,
-                            mode: geminiMode,
-                            depth: depth,
-                            useStreaming: useStreaming,
-                            systemPrompt: systemPrompt,
-                            history: history
-                        ) { piece in
-                            await coalescer.append(piece)
-                        }
-                    case .claude:
-                        return try await callClaude(
-                            model: model,
-                            apiKey: cleanKey,
-                            depth: depth,
-                            useStreaming: useStreaming,
-                            systemPrompt: systemPrompt,
-                            history: history
-                        ) { piece in
-                            await coalescer.append(piece)
-                        }
-                    case .openrouter, .groq, .openai, .deepseek, .grok, .custom:
-                        let customClean = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let endpoint = (provider == .custom && !customClean.isEmpty) ? customClean : provider.defaultEndpoint
-                        return try await callOpenAI(
-                            endpoint: endpoint,
-                            model: model,
-                            apiKey: cleanKey,
-                            depth: depth,
-                            useStreaming: useStreaming,
-                            systemPrompt: systemPrompt,
-                            history: history
-                        ) { piece in
-                            await coalescer.append(piece)
-                        }
-                    }
-                }
-
-                let fullText = try await rawSend()
-                await coalescer.flushNow()
-                return fullText
-            } catch {
-                await coalescer.clear()
-                lastError = error
-                if Task.isCancelled || error is CancellationError {
-                    throw CancellationError()
-                }
-                let emitted = await coalescer.hasReceivedAnyChunk
-                let canRetry = attempt < maxRetries && !emitted && isRetryable(error)
-                if canRetry {
-                    await onRetryStatus?(attempt + 1, maxRetries)
-                    let delay = retryDelaysSeconds[attempt]
-                    try await Task.sleep(for: .seconds(delay))
-                    continue
-                }
-                throw enrichError(error)
-            }
-        }
-
-        throw enrichError(lastError ?? NSError(
-            domain: "AIClient",
-            code: 500,
-            userInfo: [NSLocalizedDescriptionKey: "Không nhận được phản hồi từ máy chủ AI."]
-        ))
-    }
-
-    // MARK: - Gemini
-    private static func callGemini(
-        model: String,
-        apiKey: String,
-        mode: GeminiEndpointMode,
-        depth: AIContextDepth,
-        useStreaming: Bool,
-        systemPrompt: String,
-        history: [AIChatTurn],
-        onChunk: @escaping @Sendable (String) async -> Void
-    ) async throws -> String {
-        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
-        let methodAction = useStreaming ? "streamGenerateContent" : "generateContent"
-
-        let vertexBase = "https://aiplatform.googleapis.com/v1/publishers/google/models/\(encodedModel):\(methodAction)"
-        let aiStudioBase = "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):\(methodAction)"
-
-        let candidateBases: [String]
-        switch mode {
-        case .vertex: candidateBases = [vertexBase]
-        case .aiStudio: candidateBases = [aiStudioBase]
-        case .auto: candidateBases = apiKey.hasPrefix("AQ.") ? [vertexBase, aiStudioBase] : [aiStudioBase, vertexBase]
-        }
-
-        let safeHistory = sanitizeAlternatingTurns(history)
-        let contents: [[String: Any]] = safeHistory.map { turn in
-            var parts: [[String: Any]] = []
-            if !turn.text.isEmpty {
-                parts.append(["text": turn.text])
-            }
-            for img in turn.images {
-                parts.append([
-                    "inlineData": [
-                        "mimeType": img.mimeType,
-                        "data": img.base64
-                    ]
-                ])
-            }
-            return ["role": turn.isUser ? "user" : "model", "parts": parts]
-        }
-
-        let maxTokens = depth == .deep ? 4096 : 2048
-        let plainBody = try JSONSerialization.data(withJSONObject: [
-            "systemInstruction": ["parts": [["text": systemPrompt]]],
-            "contents": contents,
-            "generationConfig": [
-                "temperature": depth == .deep ? 0.25 : 0.2,
-                "maxOutputTokens": maxTokens
-            ]
-        ] as [String: Any])
-
-        let bodies: [Data]
-        if depth == .fast {
-            let fastBody = try JSONSerialization.data(withJSONObject: [
-                "systemInstruction": ["parts": [["text": systemPrompt]]],
-                "contents": contents,
-                "generationConfig": [
-                    "temperature": 0.2,
-                    "maxOutputTokens": maxTokens,
-                    "thinkingConfig": ["thinkingBudget": 0]
-                ]
-            ] as [String: Any])
-            bodies = [fastBody, plainBody]
-        } else {
-            bodies = [plainBody]
-        }
-
-        var lastError: Error?
-        for (baseIdx, baseStr) in candidateBases.enumerated() {
-            guard var comps = URLComponents(string: baseStr) else { continue }
-            var qItems = [URLQueryItem(name: "key", value: apiKey)]
-            if useStreaming { qItems.insert(URLQueryItem(name: "alt", value: "sse"), at: 0) }
-            comps.queryItems = qItems
-            guard let url = comps.url else { continue }
-
-            for (bodyIdx, payload) in bodies.enumerated() {
-                try Task.checkCancellation()
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 30
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = payload
-
-                do {
-                    if useStreaming {
-                        let (bytes, response) = try await streamSession.bytes(for: req)
-                        try await validateStreamHTTP(response: response, bytes: bytes)
-                        var accumulated = ""
-                        for try await line in bytes.lines {
-                            if Task.isCancelled { throw CancellationError() }
-                            guard line.hasPrefix("data:") else { continue }
-                            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                            guard !jsonStr.isEmpty, jsonStr != "[DONE]",
-                                  let data = jsonStr.data(using: .utf8),
-                                  let text = extractGeminiText(from: data), !text.isEmpty else { continue }
-                            accumulated += text
-                            await onChunk(text)
-                        }
-                        if accumulated.isEmpty && !Task.isCancelled {
-                            throw NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Máy chủ Gemini không trả về nội dung."])
-                        }
-                        return accumulated
-                    } else {
-                        let (data, response) = try await streamSession.data(for: req)
-                        try validateDataHTTP(response: response, data: data)
-                        let text = extractGeminiText(from: data) ?? ""
-                        if !text.isEmpty { await onChunk(text) }
-                        return text
-                    }
-                } catch {
-                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                    lastError = error
-                    let code = (error as NSError).code
-                    if code == 400 && bodyIdx + 1 < bodies.count {
-                        continue
-                    }
-                    break
-                }
-            }
-
-            let code = (lastError as NSError?)?.code ?? 0
-            let canTryNextBase = (baseIdx + 1 < candidateBases.count) && (code == 403 || code == 401 || code == 404 || code == 400)
-            if canTryNextBase && !Task.isCancelled {
-                continue
-            }
-            break
-        }
-
-        throw lastError ?? NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Không kết nối được Google Gemini API."])
-    }
-
-    private static func extractGeminiText(from data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let candidates = json["candidates"] as? [[String: Any]],
-              let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]] else { return nil }
-        var out = ""
-        for part in parts {
-            if (part["thought"] as? Bool) == true { continue }
-            if let piece = part["text"] as? String { out += piece }
-        }
-        return out
-    }
-
-    // MARK: - Anthropic Claude
-    private static func callClaude(
-        model: String,
-        apiKey: String,
-        depth: AIContextDepth,
-        useStreaming: Bool,
-        systemPrompt: String,
-        history: [AIChatTurn],
-        onChunk: @escaping @Sendable (String) async -> Void
-    ) async throws -> String {
-        guard let url = URL(string: AIProvider.claude.defaultEndpoint) else {
-            throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "URL Claude không hợp lệ."])
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 35
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-
-        let safeHistory = sanitizeAlternatingTurns(history)
-        let messages: [[String: Any]] = safeHistory.map { turn in
-            if turn.images.isEmpty {
-                return ["role": turn.isUser ? "user" : "assistant", "content": turn.text]
-            }
-            var blocks: [[String: Any]] = turn.images.map { img in
-                [
-                    "type": "image",
-                    "source": [
-                        "type": "base64",
-                        "media_type": img.mimeType,
-                        "data": img.base64
-                    ]
-                ]
-            }
-            if !turn.text.isEmpty {
-                blocks.append(["type": "text", "text": turn.text])
-            }
-            return ["role": turn.isUser ? "user" : "assistant", "content": blocks]
-        }
-
-        let body: [String: Any] = [
-            "model": model,
-            "max_tokens": depth == .deep ? 4096 : 2048,
-            "stream": useStreaming,
-            "system": systemPrompt,
-            "messages": messages
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        if useStreaming {
-            let (bytes, response) = try await streamSession.bytes(for: req)
-            try await validateStreamHTTP(response: response, bytes: bytes)
-            var accumulated = ""
-            for try await line in bytes.lines {
-                if Task.isCancelled { throw CancellationError() }
-                guard line.hasPrefix("data:") else { continue }
-                let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                guard let data = jsonStr.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (json["type"] as? String) == "content_block_delta",
-                      let delta = json["delta"] as? [String: Any],
-                      let piece = delta["text"] as? String, !piece.isEmpty else { continue }
-                accumulated += piece
-                await onChunk(piece)
-            }
-            return accumulated
-        } else {
-            let (data, response) = try await streamSession.data(for: req)
-            try validateDataHTTP(response: response, data: data)
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let content = json["content"] as? [[String: Any]] {
-                let text = content.compactMap { $0["text"] as? String }.joined()
-                if !text.isEmpty { await onChunk(text) }
-                return text
-            }
-            return ""
-        }
-    }
-
-    // MARK: - OpenAI-Compatible (OpenAI, OpenRouter, Groq, DeepSeek, Grok, Custom)
-    private static func callOpenAI(
-        endpoint: String,
-        model: String,
-        apiKey: String,
-        depth: AIContextDepth,
-        useStreaming: Bool,
-        systemPrompt: String,
-        history: [AIChatTurn],
-        onChunk: @escaping @Sendable (String) async -> Void
-    ) async throws -> String {
-        guard let url = URL(string: endpoint) else {
-            throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "Endpoint API không hợp lệ."])
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 35
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-
-        var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
-        for turn in sanitizeAlternatingTurns(history) {
-            if turn.images.isEmpty {
-                messages.append(["role": turn.isUser ? "user" : "assistant", "content": turn.text])
-            } else {
-                var parts: [[String: Any]] = []
-                if !turn.text.isEmpty {
-                    parts.append(["type": "text", "text": turn.text])
-                }
-                for img in turn.images {
-                    parts.append([
-                        "type": "image_url",
-                        "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64)"]
-                    ])
-                }
-                messages.append(["role": turn.isUser ? "user" : "assistant", "content": parts])
-            }
-        }
-
-        let body: [String: Any] = [
-            "model": model,
-            "stream": useStreaming,
-            "messages": messages,
-            "temperature": depth == .deep ? 0.25 : 0.2
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        if useStreaming {
-            let (bytes, response) = try await streamSession.bytes(for: req)
-            try await validateStreamHTTP(response: response, bytes: bytes)
-            var accumulated = ""
-            for try await line in bytes.lines {
-                if Task.isCancelled { throw CancellationError() }
-                guard line.hasPrefix("data:") else { continue }
-                let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                guard !jsonStr.isEmpty, jsonStr != "[DONE]",
-                      let data = jsonStr.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let choices = json["choices"] as? [[String: Any]],
-                      let delta = choices.first?["delta"] as? [String: Any],
-                      let piece = delta["content"] as? String, !piece.isEmpty else { continue }
-                accumulated += piece
-                await onChunk(piece)
-            }
-            return accumulated
-        } else {
-            let (data, response) = try await streamSession.data(for: req)
-            try validateDataHTTP(response: response, data: data)
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let choices = json["choices"] as? [[String: Any]],
-               let msg = choices.first?["message"] as? [String: Any],
-               let text = msg["content"] as? String {
-                if !text.isEmpty { await onChunk(text) }
-                return text
-            }
-            return ""
-        }
-    }
-
-    // MARK: - Live Key Verification, Model Scanning & Smart Fast/Deep Picker
-    static func scanModels(
-        provider: AIProvider,
-        apiKey: String,
-        geminiMode: GeminiEndpointMode,
-        customEndpoint: String
-    ) async throws -> ModelScanResult {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKey.isEmpty else {
-            throw NSError(domain: "AIClient", code: 401, userInfo: [NSLocalizedDescriptionKey: "Hãy dán API Key trước khi quét."])
-        }
-
-        if provider == .gemini {
-            let vertexBase = "https://aiplatform.googleapis.com/v1/publishers/google/models"
-            let aiStudioBase = "https://generativelanguage.googleapis.com/v1beta/models"
-            let candidates: [(base: String, label: String)]
-            switch geminiMode {
-            case .vertex: candidates = [(vertexBase, "Vertex AI")]
-            case .aiStudio: candidates = [(aiStudioBase, "AI Studio")]
-            case .auto:
-                candidates = cleanKey.hasPrefix("AQ.")
-                    ? [(vertexBase, "Vertex AI"), (aiStudioBase, "AI Studio")]
-                    : [(aiStudioBase, "AI Studio"), (vertexBase, "Vertex AI")]
-            }
-
-            var lastErr: Error?
-            for candidate in candidates {
-                try Task.checkCancellation()
-                guard var comps = URLComponents(string: candidate.base) else { continue }
-                comps.queryItems = [URLQueryItem(name: "key", value: cleanKey)]
-                guard let url = comps.url else { continue }
-
-                do {
-                    var req = URLRequest(url: url)
-                    req.timeoutInterval = 15
-                    let (data, response) = try await scanSession.data(for: req)
-                    try validateDataHTTP(response: response, data: data)
-                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let models = json["models"] as? [[String: Any]] {
-                        let rawNames = models.compactMap { item -> String? in
-                            guard let raw = item["name"] as? String else { return nil }
-                            if let methods = item["supportedGenerationMethods"] as? [String],
-                               !methods.contains("generateContent") {
-                                return nil
-                            }
-                            return raw.components(separatedBy: "/").last
-                        }
-                        let filtered = filterChatModels(rawNames, provider: .gemini)
-                        if !filtered.isEmpty {
-                            let picked = pickFastAndDeep(from: filtered, provider: .gemini)
-                            return ModelScanResult(
-                                models: filtered,
-                                recommendedFast: picked.fast,
-                                recommendedDeep: picked.deep,
-                                endpointNote: candidate.label
-                            )
-                        }
-                    }
-                } catch {
-                    if error is CancellationError { throw error }
-                    lastErr = error
-                }
-            }
-            throw enrichError(lastErr ?? NSError(domain: "AIClient", code: 401, userInfo: [NSLocalizedDescriptionKey: "Key không hợp lệ hoặc không có model Gemini khả dụng."]))
-        }
-
-        let modelsEndpoint: String
-        switch provider {
-        case .openai: modelsEndpoint = "https://api.openai.com/v1/models"
-        case .groq: modelsEndpoint = "https://api.groq.com/openai/v1/models"
-        case .deepseek: modelsEndpoint = "https://api.deepseek.com/models"
-        case .grok: modelsEndpoint = "https://api.x.ai/v1/models"
-        case .openrouter: modelsEndpoint = "https://openrouter.ai/api/v1/models"
-        case .claude: modelsEndpoint = "https://api.anthropic.com/v1/models"
-        case .custom:
-            let cleanBase = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-            let stripped = cleanBase.replacingOccurrences(of: "/chat/completions", with: "")
-            modelsEndpoint = stripped.hasSuffix("/") ? "\(stripped)models" : "\(stripped)/models"
-        case .gemini:
-            modelsEndpoint = ""
-        }
-
-        guard let url = URL(string: modelsEndpoint) else {
-            throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "Endpoint quét model không hợp lệ."])
-        }
-
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        if provider == .claude {
-            req.setValue(cleanKey, forHTTPHeaderField: "x-api-key")
-            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        } else {
-            req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
-        }
-
-        let (data, response) = try await scanSession.data(for: req)
-        try validateDataHTTP(response: response, data: data)
-
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else {
-            throw NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Dữ liệu danh sách model trả về không đúng định dạng."])
-        }
-
-        let rawIDs = list.compactMap { $0["id"] as? String }
-        let filtered = filterChatModels(rawIDs, provider: provider)
-        guard !filtered.isEmpty else {
-            throw NSError(domain: "AIClient", code: 404, userInfo: [NSLocalizedDescriptionKey: "API Key hợp lệ nhưng không có model chat nào khả dụng."])
-        }
-
-        let picked = pickFastAndDeep(from: filtered, provider: provider)
-        return ModelScanResult(
-            models: filtered,
-            recommendedFast: picked.fast,
-            recommendedDeep: picked.deep,
-            endpointNote: nil
-        )
-    }
-
-    private static func filterChatModels(_ raw: [String], provider: AIProvider) -> [String] {
-        let excludedKeywords = [
-            "embedding", "embed", "whisper", "tts", "dall-e", "imagen", "veo",
-            "moderation", "audio", "realtime", "transcribe", "sora", "babbage",
-            "davinci", "aqa", "lyria", "playai", "guard", "vision-preview-only",
-            "speech", "image-gen", "video"
-        ]
-
-        var seen: Set<String> = []
-        let filtered = raw.filter { id in
-            let lower = id.lowercased()
-            guard !seen.contains(id) else { return false }
-            if excludedKeywords.contains(where: { lower.contains($0) }) {
-                return false
-            }
-            switch provider {
-            case .openai:
-                let allowedPrefixes = ["gpt-", "o1", "o3", "o4", "chatgpt-"]
-                guard allowedPrefixes.contains(where: { lower.hasPrefix($0) }) else { return false }
-            case .gemini:
-                guard lower.contains("gemini") || lower.contains("gemma") else { return false }
-            case .claude:
-                guard lower.contains("claude") else { return false }
-            case .grok:
-                guard lower.contains("grok") else { return false }
-            case .deepseek:
-                guard lower.contains("deepseek") else { return false }
-            case .groq, .openrouter, .custom:
-                break
-            }
-            seen.insert(id)
-            return true
-        }
-
-        // Sắp xếp đưa model mới/nổi bật lên trước
-        return filtered.sorted { a, b in
-            let sa = modelRecencyScore(a)
-            let sb = modelRecencyScore(b)
-            if sa != sb { return sa > sb }
-            return a.localizedStandardCompare(b) == .orderedAscending
-        }
-    }
-
-    private static func pickFastAndDeep(from models: [String], provider: AIProvider) -> (fast: String, deep: String) {
-        let fastScore: (String) -> Int = { name in
-            let l = name.lowercased()
-            var score = modelRecencyScore(name)
-            if l.contains("flash-lite") || l.contains("nano") { score += 55 }
-            if l.contains("flash") || l.contains("mini") || l.contains("haiku") || l.contains("instant") { score += 80 }
-            if l.contains("8b") || l.contains("chat") { score += 35 }
-            if provider == .openrouter && l.contains(":free") { score += 90 }
-            if l.contains("pro") || l.contains("opus") || l.contains("reasoner") || l.contains("r1") { score -= 25 }
-            return score
-        }
-
-        let deepScore: (String) -> Int = { name in
-            let l = name.lowercased()
-            var score = modelRecencyScore(name)
-            if l.contains("opus") || l.contains("reasoner") || l.contains("r1") || l.contains("o3") || l.contains("o4") { score += 85 }
-            if l.contains("pro") || l.contains("sonnet") || l.contains("gpt-5") || l.contains("gpt-4.1") || l.contains("120b") || l.contains("70b") { score += 75 }
-            if l.contains("grok-4") || l.contains("grok-3") { score += 65 }
-            if provider == .openrouter && l.contains(":free") { score += 60 }
-            if l.contains("mini") || l.contains("nano") || l.contains("lite") || l.contains("haiku") || l.contains("8b") { score -= 30 }
-            return score
-        }
-
-        let bestFast = models.max(by: { fastScore($0) < fastScore($1) }) ?? models[0]
-        let bestDeep = models.max(by: { deepScore($0) < deepScore($1) }) ?? bestFast
-        return (bestFast, bestDeep)
-    }
-
-    private static func modelRecencyScore(_ id: String) -> Int {
-        let lower = id.lowercased()
-        var score = 0
-        if lower.contains("preview") || lower.contains("exp") { score -= 5 }
-        if lower.contains("latest") { score += 12 }
-
-        // Trích số phiên bản lớn nhất trong tên model (vd 2.5 -> 25, 4.1 -> 41, 3.8 -> 38)
-        let tokens = lower.components(separatedBy: CharacterSet(charactersIn: "-_/ :"))
-        for token in tokens {
-            if let num = Double(token), num > 0 && num < 100 {
-                score += Int(num * 10)
-            } else if token.hasPrefix("v"), let num = Double(token.dropFirst()), num > 0 && num < 100 {
-                score += Int(num * 10)
-            }
-        }
-        return score
-    }
-
-    // MARK: - HTTP Validation & Friendly Error Messages
-    private static func validateStreamHTTP(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
-        guard let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) else { return }
-        var errText = ""
-        for try await line in bytes.lines {
-            errText += line
-            if errText.count > 460 { break }
-        }
-        throw NSError(
-            domain: "AIClient",
-            code: http.statusCode,
-            userInfo: [NSLocalizedDescriptionKey: formatHTTPError(code: http.statusCode, rawBody: errText)]
-        )
-    }
-
-    private static func validateDataHTTP(response: URLResponse, data: Data) throws {
-        guard let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) else { return }
-        let errText = String(data: data, encoding: .utf8) ?? ""
-        throw NSError(
-            domain: "AIClient",
-            code: http.statusCode,
-            userInfo: [NSLocalizedDescriptionKey: formatHTTPError(code: http.statusCode, rawBody: String(errText.prefix(460)))]
-        )
-    }
-
-    private static func formatHTTPError(code: Int, rawBody: String) -> String {
-        switch code {
-        case 401: return "API Key không hợp lệ hoặc đã bị thu hồi (401)."
-        case 403: return "API Key không có quyền truy cập model/endpoint này (403). \(rawBody)"
-        case 404: return "Model không tồn tại hoặc key không hỗ trợ model này (404). Hãy bấm Quét lại model."
-        case 429: return "Vượt giới hạn tốc độ / hết hạn mức (429). Đã tự thử lại nhưng máy chủ vẫn bận."
-        case 500...599: return "Máy chủ AI đang quá tải (\(code)). Đã tự thử lại không thành công, hãy bấm Thử lại sau vài giây."
-        default: return "Lỗi API (\(code)): \(rawBody)"
-        }
-    }
-
-    private static func enrichError(_ error: Error) -> Error {
-        let ns = error as NSError
-        let msg = ns.localizedDescription
-        if ns.domain == NSURLErrorDomain {
-            switch ns.code {
-            case NSURLErrorTimedOut:
-                return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Quá thời gian phản hồi sau khi đã thử lại. Hãy kiểm tra mạng hoặc bấm Thử lại."])
-            case NSURLErrorNotConnectedToInternet:
-                return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Thiết bị đang ngoại tuyến. Hãy kiểm tra Wi-Fi hoặc 5G rồi bấm Thử lại."])
-            case NSURLErrorNetworkConnectionLost:
-                return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Kết nối mạng bị ngắt giữa chừng. Hãy bấm Thử lại."])
-            default:
-                break
-            }
-        }
-        if ns.code == 403 && (msg.contains("aiplatform.googleapis.com") || msg.contains("PERMISSION_DENIED")) {
-            return NSError(domain: "AIClient", code: 403, userInfo: [NSLocalizedDescriptionKey: "Dự án Google Cloud chưa bật Vertex AI API (aiplatform.googleapis.com). Hãy đổi Cổng Gemini sang AI Studio hoặc bật Vertex AI trong Google Cloud Console."])
-        }
-        return error
-    }
-}
-
-// MARK: - AI Patch Parser & Executor
-enum AIPatchEngine {
-    static func extractPatch(from text: String) -> (cleanText: String, patch: AIPatchEnvelope?) {
-        let markers = ["```ipa_patch", "```json"]
-        for marker in markers {
-            guard let startRange = text.range(of: marker) else { continue }
-            let afterStart = startRange.upperBound
-            guard let endRange = text.range(of: "```", range: afterStart..<text.endIndex) else { continue }
-            let rawJSON = String(text[afterStart..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let data = rawJSON.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode(AIPatchEnvelope.self, from: data),
-               !decoded.actions.isEmpty {
-                var stripped = text
-                stripped.removeSubrange(startRange.lowerBound..<endRange.upperBound)
-                return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), decoded)
-            }
-        }
-        return (text, nil)
-    }
-
-    static func resolveSafeURL(_ relPath: String, appBundleURL: URL, workspaceRoot: URL) -> URL? {
-        let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !clean.isEmpty, !clean.contains("..") else { return nil }
-        let candidate = clean.hasPrefix("Payload/")
-            ? workspaceRoot.appendingPathComponent(clean)
-            : appBundleURL.appendingPathComponent(clean)
-        guard candidate.standardizedFileURL.path.hasPrefix(workspaceRoot.standardizedFileURL.path) else { return nil }
-        return candidate
-    }
-
-    static func targetURLs(for actions: [AIPatchAction], appBundleURL: URL, workspaceRoot: URL) -> [URL] {
-        var urls: [URL] = []
-        let infoURL = appBundleURL.appendingPathComponent("Info.plist")
-        for action in actions {
-            switch action.type {
-            case "set_plist", "delete_plist":
-                if !urls.contains(infoURL) { urls.append(infoURL) }
-            case "patch_plist_file", "delete_path", "write_text_file", "replace_in_file":
-                if let p = action.path,
-                   let u = resolveSafeURL(p, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
-                   !urls.contains(u) {
-                    urls.append(u)
-                }
-            default:
-                break
-            }
-        }
-        return urls
-    }
-
-    static func apply(actions: [AIPatchAction], appBundleURL: URL, workspaceRoot: URL) -> [String] {
-        var logs: [String] = []
-        let infoURL = appBundleURL.appendingPathComponent("Info.plist")
-        let fm = FileManager.default
-
-        func convertValue(_ raw: String, type: String?) -> Any {
-            switch (type ?? "string").lowercased() {
-            case "bool", "boolean":
-                return ["true", "1", "yes"].contains(raw.lowercased())
-            case "int", "integer", "number":
-                return Int(raw) ?? 0
-            case "array", "array_string":
-                return raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            default:
-                return raw
-            }
-        }
-
-        for action in actions {
-            switch action.type {
-            case "set_plist":
-                guard let key = action.key, let val = action.value, var dict = PlistHelper.readDict(url: infoURL) else {
-                    logs.append("⚠️ Bỏ qua set_plist (thiếu key/value)")
-                    continue
-                }
-                dict[key] = convertValue(val, type: action.valueType)
-                do {
-                    try PlistHelper.writeDict(dict, to: infoURL)
-                    logs.append("✓ Sửa Info.plist: \(key) = \(val)")
-                } catch {
-                    logs.append("❌ Lỗi ghi Info.plist: \(error.localizedDescription)")
-                }
-
-            case "delete_plist":
-                guard let key = action.key, var dict = PlistHelper.readDict(url: infoURL) else { continue }
-                dict.removeValue(forKey: key)
-                do {
-                    try PlistHelper.writeDict(dict, to: infoURL)
-                    logs.append("✓ Đã xóa key Info.plist: \(key)")
-                } catch {
-                    logs.append("❌ Lỗi xóa key \(key): \(error.localizedDescription)")
-                }
-
-            case "patch_plist_file":
-                guard let rel = action.path,
-                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
-                      let key = action.key,
-                      var dict = PlistHelper.readDict(url: target) else {
-                    logs.append("⚠️ Không đọc được Plist: \(action.path ?? "")")
-                    continue
-                }
-                if let val = action.value {
-                    dict[key] = convertValue(val, type: action.valueType)
-                } else {
-                    dict.removeValue(forKey: key)
-                }
-                do {
-                    try PlistHelper.writeDict(dict, to: target)
-                    logs.append("✓ Sửa \(rel): \(key)")
-                } catch {
-                    logs.append("❌ Lỗi lưu \(rel): \(error.localizedDescription)")
-                }
-
-            case "delete_path":
-                guard let rel = action.path,
-                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot) else {
-                    logs.append("⚠️ Đường dẫn không hợp lệ: \(action.path ?? "")")
-                    continue
-                }
-                if fm.fileExists(atPath: target.path) {
-                    do {
-                        try fm.removeItem(at: target)
-                        logs.append("✓ Đã xóa: \(rel)")
-                    } catch {
-                        logs.append("❌ Lỗi xóa \(rel): \(error.localizedDescription)")
-                    }
-                } else {
-                    logs.append("• Không tồn tại: \(rel)")
-                }
-
-            case "write_text_file":
-                guard let rel = action.path,
-                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
-                      let content = action.content else {
-                    logs.append("⚠️ Thiếu nội dung cho write_text_file")
-                    continue
-                }
-                do {
-                    try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try Data(content.utf8).write(to: target, options: .atomic)
-                    logs.append("✓ Đã ghi tệp: \(rel)")
-                } catch {
-                    logs.append("❌ Lỗi ghi \(rel): \(error.localizedDescription)")
-                }
-
-            case "replace_in_file":
-                guard let rel = action.path,
-                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
-                      let find = action.find,
-                      let replace = action.replace,
-                      let text = try? String(contentsOf: target, encoding: .utf8) else {
-                    logs.append("⚠️ Không đọc được tệp để thay chuỗi: \(action.path ?? "")")
-                    continue
-                }
-                let updated = text.replacingOccurrences(of: find, with: replace)
-                do {
-                    try Data(updated.utf8).write(to: target, options: .atomic)
-                    logs.append("✓ Đã thay chuỗi trong \(rel)")
-                } catch {
-                    logs.append("❌ Lỗi ghi \(rel): \(error.localizedDescription)")
-                }
-
-            default:
-                logs.append("⚠️ Không hỗ trợ lệnh: \(action.type)")
-            }
-        }
-        return logs
-    }
-}
-
-// MARK: - Native UIKit File Picker & Share Helper
-@MainActor
-final class NativeFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
-    static let shared = NativeFilePicker()
-
-    private var completion: (([URL]) -> Void)?
-    private weak var activePicker: UIDocumentPickerViewController?
-    private var queuedAllowsMultiple = false
-    private var queuedTypes: [UTType]?
-    private var isPresentationPending = false
-
-    static var supportedTypes: [UTType] {
-        var list: [UTType] = [.item, .data, .content, .archive, .zip, .json, .propertyList, .plainText, .image, .png, .jpeg]
-        for ext in ["ipa", "dylib", "deb", "plist", "mobileprovision", "strings", "xml", "cfg", "lua"] {
-            if let t = UTType(filenameExtension: ext) { list.append(t) }
-        }
-        return list
-    }
-
-    /// Hạ bàn phím đang mở (an toàn khi gọi bất cứ lúc nào, kể cả khi không có ô nhập nào đang focus).
-    static func dismissKeyboard() {
-        _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
-
-    /// Picker của chính mình còn đang hiển thị (kiểm tra theo trạng thái UIKit thật, không dùng cờ Bool dễ bị lệch).
-    private var isPickerOnScreen: Bool {
-        guard let picker = activePicker else { return false }
-        return picker.presentingViewController != nil || picker.isBeingPresented
-    }
-
-    func pick(allowsMultiple: Bool = false, types: [UTType]? = nil, completion: @escaping ([URL]) -> Void) {
-        // 1. Luôn hạ bàn phím trước khi mở picker
-        Self.dismissKeyboard()
-
-        // 2. Đã có picker đang mở / đang chờ present → không chồng thêm picker thứ hai (nguyên nhân gây đơ nút Open)
-        guard !isPickerOnScreen, !isPresentationPending else { return }
-
-        self.completion = completion
-        queuedAllowsMultiple = allowsMultiple
-        queuedTypes = types
-        isPresentationPending = true
-        attemptPresent(retriesLeft: 8)
-    }
-
-    private func attemptPresent(retriesLeft: Int) {
-        guard let presenter = Self.topViewController() else {
-            let handler = completion
-            completion = nil
-            isPresentationPending = false
-            handler?([])
-            return
-        }
-
-        // 3. ViewController trên cùng đang present/dismiss dở (sheet, dialog, bàn phím...) → đợi xong rồi mới present
-        if Self.isTransitioning(presenter) {
-            guard retriesLeft > 0 else {
-                completion = nil
-                isPresentationPending = false
-                return
-            }
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(150))
-                self?.attemptPresent(retriesLeft: retriesLeft - 1)
-            }
-            return
-        }
-
-        let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: queuedTypes ?? Self.supportedTypes,
-            asCopy: true
-        )
-        picker.delegate = self
-        picker.allowsMultipleSelection = queuedAllowsMultiple
-        picker.shouldShowFileExtensions = true
-        picker.modalPresentationStyle = .formSheet
-        picker.presentationController?.delegate = self
-
-        activePicker = picker
-        isPresentationPending = false
-        presenter.present(picker, animated: true)
-    }
-
-    private static func isTransitioning(_ vc: UIViewController) -> Bool {
-        vc.isBeingPresented || vc.isBeingDismissed || vc.isMovingToParent || vc.isMovingFromParent || vc is UIAlertController
-    }
-
-    nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        Task { @MainActor in
-            let handler = self.completion
-            self.completion = nil
-            self.isPresentationPending = false
-            handler?(urls)
-        }
-    }
-
-    nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        Task { @MainActor in
-            self.completion = nil
-            self.isPresentationPending = false
-        }
-    }
-
-    /// Người dùng vuốt xuống để đóng picker → reset trạng thái để lần sau vẫn bấm mở bình thường.
-    nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        Task { @MainActor in
-            self.completion = nil
-            self.isPresentationPending = false
-        }
-    }
-
-    static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
-        var top = window?.rootViewController
-        while let presented = top?.presentedViewController {
-            top = presented
-        }
-        return top
-    }
-}
-
-@MainActor
-enum NativeShareHelper {
-    static func share(url: URL) {
-        guard let presenter = NativeFilePicker.topViewController() else { return }
-        let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        if let pop = vc.popoverPresentationController {
-            pop.sourceView = presenter.view
-            pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
-            pop.permittedArrowDirections = []
-        }
-        presenter.present(vc, animated: true)
     }
 }
 
@@ -2375,7 +1148,6 @@ enum ZIPArchive {
         }
     }
 
-    /// Liệt kê nhanh cấu trúc gói ZIP/DOCX/XLSX/PPTX không cần giải nén ra đĩa
     static func listEntries(zipURL: URL, maxEntries: Int = 500) throws -> [ZIPListEntry] {
         let handle = try FileHandle(forReadingFrom: zipURL)
         defer { try? handle.close() }
@@ -2391,7 +1163,6 @@ enum ZIPArchive {
         }
     }
 
-    /// Giải nén chọn lọc vào RAM (dùng cho DOCX, XLSX, PPTX, ZIP preview) kèm giới hạn dung lượng
     static func readEntriesData(
         zipURL: URL,
         matching predicate: (String) -> Bool,
@@ -2411,13 +1182,9 @@ enum ZIPArchive {
                   predicate(entry.name) else { continue }
 
             let expected = Int(entry.uncompressedSize)
-            if accumulated + expected > maxTotalBytes {
-                continue
-            }
+            if accumulated + expected > maxTotalBytes { continue }
             let data = try readEntryPayload(handle: handle, entry: entry)
-            if accumulated + data.count > maxTotalBytes {
-                continue
-            }
+            if accumulated + data.count > maxTotalBytes { continue }
             accumulated += data.count
             result[entry.name] = data
         }
@@ -2739,9 +1506,7 @@ enum MachOInspector {
             guard cmdsize >= 8, pos + cmdsize <= cmdData.count else { break }
 
             if cmd == 0x2C || cmd == 0x21 {
-                if pos + 20 <= cmdData.count {
-                    cryptID = readU32LE(cmdData, pos + 16)
-                }
+                if pos + 20 <= cmdData.count { cryptID = readU32LE(cmdData, pos + 16) }
             } else if cmd == 0x32 {
                 if pos + 20 <= cmdData.count {
                     minOS = decodeVersion(readU32LE(cmdData, pos + 12))
@@ -3126,8 +1891,1221 @@ enum AppIconBatchReplacer {
         return replacedCount
     }
 }
+// MARK: - AI Provider & Config Models
+enum GeminiEndpointMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case auto = "Tự động"
+    case vertex = "Vertex AI (aiplatform)"
+    case aiStudio = "AI Studio (generativelanguage)"
 
-// MARK: - Workspace Value Models
+    var id: String { rawValue }
+}
+
+enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
+    case gemini = "Google Gemini"
+    case openrouter = "OpenRouter (Free / All)"
+    case groq = "Groq (Siêu nhanh)"
+    case openai = "OpenAI"
+    case claude = "Anthropic Claude"
+    case deepseek = "DeepSeek"
+    case grok = "xAI Grok"
+    case custom = "Custom OpenAI API"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .gemini: return "sparkles"
+        case .openrouter: return "network"
+        case .groq: return "bolt.fill"
+        case .openai: return "brain.head.profile"
+        case .claude: return "cpu"
+        case .deepseek: return "magnifyingglass.circle"
+        case .grok: return "flame.fill"
+        case .custom: return "server.rack"
+        }
+    }
+
+    var defaultEndpoint: String {
+        switch self {
+        case .gemini: return "https://aiplatform.googleapis.com/v1/publishers/google/models"
+        case .openrouter: return "https://openrouter.ai/api/v1/chat/completions"
+        case .groq: return "https://api.groq.com/openai/v1/chat/completions"
+        case .openai: return "https://api.openai.com/v1/chat/completions"
+        case .claude: return "https://api.anthropic.com/v1/messages"
+        case .deepseek: return "https://api.deepseek.com/chat/completions"
+        case .grok: return "https://api.x.ai/v1/chat/completions"
+        case .custom: return "https://api.openai.com/v1/chat/completions"
+        }
+    }
+
+    var presetModels: [String] {
+        switch self {
+        case .gemini:
+            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+        case .openrouter:
+            return [
+                "google/gemma-3-27b-it:free",
+                "deepseek/deepseek-r1-0528:free",
+                "meta-llama/llama-3.3-70b-instruct:free",
+                "google/gemini-2.5-flash"
+            ]
+        case .groq:
+            return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
+        case .openai:
+            return ["gpt-4.1-mini", "gpt-4.1", "gpt-4o", "o4-mini"]
+        case .claude:
+            return ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]
+        case .deepseek:
+            return ["deepseek-chat", "deepseek-reasoner"]
+        case .grok:
+            return ["grok-3-mini", "grok-3"]
+        case .custom:
+            return ["gpt-4o", "claude-sonnet-4", "gemini-2.5-flash"]
+        }
+    }
+
+    var keyPlaceholder: String {
+        switch self {
+        case .gemini: return "AIza... hoặc AQ.Ab8RN..."
+        case .openrouter: return "sk-or-v1-..."
+        case .groq: return "gsk_..."
+        case .openai: return "sk-proj-..."
+        case .claude: return "sk-ant-..."
+        case .deepseek: return "sk-..."
+        case .grok: return "xai-..."
+        case .custom: return "Bearer API Key..."
+        }
+    }
+
+    static func detectProvider(fromKey key: String) -> AIProvider? {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if k.hasPrefix("sk-or-v1-") { return .openrouter }
+        if k.hasPrefix("sk-ant-") { return .claude }
+        if k.hasPrefix("gsk_") { return .groq }
+        if k.hasPrefix("xai-") { return .grok }
+        if k.hasPrefix("AIza") || k.hasPrefix("AQ.") { return .gemini }
+        if k.hasPrefix("sk-proj-") { return .openai }
+        return nil
+    }
+}
+
+enum AIContextDepth: String, CaseIterable, Identifiable, Sendable {
+    case fast = "Nhanh"
+    case deep = "Sâu"
+
+    var id: String { rawValue }
+}
+
+struct AIImagePayload: Sendable {
+    let mimeType: String
+    let base64: String
+}
+
+struct AIChatTurn: Sendable {
+    let isUser: Bool
+    let text: String
+    let images: [AIImagePayload]
+
+    init(isUser: Bool, text: String, images: [AIImagePayload] = []) {
+        self.isUser = isUser
+        self.text = text
+        self.images = images
+    }
+}
+
+struct ModelScanResult: Sendable {
+    let models: [String]
+    let recommendedFast: String
+    let recommendedDeep: String
+    let endpointNote: String?
+}
+
+struct AIPatchAction: Codable, Identifiable, Sendable {
+    var id: String { "\(type)|\(key ?? "")|\(path ?? "")|\(value ?? "")|\(find ?? "")" }
+    let type: String
+    let key: String?
+    let value: String?
+    let valueType: String?
+    let path: String?
+    let content: String?
+    let find: String?
+    let replace: String?
+    let note: String?
+
+    var displayTitle: String {
+        switch type {
+        case "set_plist": return "Sửa Info.plist: \(key ?? "?") = \(value ?? "")"
+        case "delete_plist": return "Xóa key Info.plist: \(key ?? "?")"
+        case "patch_plist_file": return "Sửa Plist \(path ?? ""): \(key ?? "?") = \(value ?? "")"
+        case "delete_path": return "Xóa tệp/thư mục: \(path ?? "?")"
+        case "write_text_file": return "Ghi tệp: \(path ?? "?")"
+        case "replace_in_file": return "Thay chuỗi trong \(path ?? "?")"
+        default: return note ?? type
+        }
+    }
+}
+
+struct AIPatchEnvelope: Codable, Sendable {
+    let summary: String?
+    let actions: [AIPatchAction]
+}
+
+// MARK: - Stream Chunk Coalescer (~55ms UI Batching)
+actor StreamChunkCoalescer {
+    private(set) var hasReceivedAnyChunk = false
+    private var buffer = ""
+    private var flushTask: Task<Void, Never>?
+    private let intervalNanoseconds: UInt64
+    private let onBatch: @Sendable (String) async -> Void
+
+    init(intervalMilliseconds: UInt64 = 55, onBatch: @escaping @Sendable (String) async -> Void) {
+        self.intervalNanoseconds = intervalMilliseconds * 1_000_000
+        self.onBatch = onBatch
+    }
+
+    func append(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        hasReceivedAnyChunk = true
+        buffer += chunk
+        if flushTask == nil {
+            flushTask = Task {
+                try? await Task.sleep(nanoseconds: intervalNanoseconds)
+                await self.flushNow()
+            }
+        }
+    }
+
+    func flushNow() async {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !buffer.isEmpty else { return }
+        let out = buffer
+        buffer = ""
+        await onBatch(out)
+    }
+
+    func clear() {
+        flushTask?.cancel()
+        flushTask = nil
+        buffer = ""
+    }
+}
+
+// MARK: - High-Speed Resilient AI Networking Client (v6.5)
+enum AIClient {
+    private static let streamSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 35
+        cfg.timeoutIntervalForResource = 200
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let scanSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let retryDelaysSeconds: [Double] = [1.0, 2.5]
+
+    private static func isRetryable(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            let retryableURLCodes: Set<Int> = [
+                NSURLErrorTimedOut,
+                NSURLErrorNetworkConnectionLost,
+                NSURLErrorCannotConnectToHost,
+                NSURLErrorCannotFindHost,
+                NSURLErrorDNSLookupFailed,
+                NSURLErrorNotConnectedToInternet
+            ]
+            return retryableURLCodes.contains(ns.code)
+        }
+        return ns.code == 429 || (500...599).contains(ns.code)
+    }
+
+    private static func sanitizeAlternatingTurns(_ history: [AIChatTurn]) -> [AIChatTurn] {
+        var cleaned: [AIChatTurn] = []
+        for turn in history {
+            let t = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty || !turn.images.isEmpty else { continue }
+            if cleaned.isEmpty && !turn.isUser { continue }
+            if let last = cleaned.last, last.isUser == turn.isUser {
+                let mergedText = [last.text, t].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                cleaned[cleaned.count - 1] = AIChatTurn(
+                    isUser: last.isUser,
+                    text: mergedText,
+                    images: last.images + turn.images
+                )
+            } else {
+                cleaned.append(AIChatTurn(isUser: turn.isUser, text: t, images: turn.images))
+            }
+        }
+        return cleaned
+    }
+
+    static func send(
+        provider: AIProvider,
+        model: String,
+        apiKey: String,
+        geminiMode: GeminiEndpointMode,
+        customEndpoint: String,
+        depth: AIContextDepth,
+        useStreaming: Bool,
+        systemPrompt: String,
+        history: [AIChatTurn],
+        onRetryStatus: (@Sendable (Int, Int) async -> Void)? = nil,
+        onBatchChunk: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            throw NSError(
+                domain: "AIClient",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "Chưa gắn API Key cho \(provider.rawValue). Bấm vào nút Model phía trên để dán key."]
+            )
+        }
+
+        let maxRetries = retryDelaysSeconds.count
+        var lastError: Error?
+
+        for attempt in 0...maxRetries {
+            try Task.checkCancellation()
+            let coalescer = StreamChunkCoalescer(intervalMilliseconds: 55, onBatch: onBatchChunk)
+
+            do {
+                let rawSend: () async throws -> String = {
+                    switch provider {
+                    case .gemini:
+                        return try await callGemini(
+                            model: model,
+                            apiKey: cleanKey,
+                            mode: geminiMode,
+                            depth: depth,
+                            useStreaming: useStreaming,
+                            systemPrompt: systemPrompt,
+                            history: history
+                        ) { piece in
+                            await coalescer.append(piece)
+                        }
+                    case .claude:
+                        return try await callClaude(
+                            model: model,
+                            apiKey: cleanKey,
+                            depth: depth,
+                            useStreaming: useStreaming,
+                            systemPrompt: systemPrompt,
+                            history: history
+                        ) { piece in
+                            await coalescer.append(piece)
+                        }
+                    case .openrouter, .groq, .openai, .deepseek, .grok, .custom:
+                        let customClean = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let endpoint = (provider == .custom && !customClean.isEmpty) ? customClean : provider.defaultEndpoint
+                        return try await callOpenAI(
+                            endpoint: endpoint,
+                            model: model,
+                            apiKey: cleanKey,
+                            depth: depth,
+                            useStreaming: useStreaming,
+                            systemPrompt: systemPrompt,
+                            history: history
+                        ) { piece in
+                            await coalescer.append(piece)
+                        }
+                    }
+                }
+
+                let fullText = try await rawSend()
+                await coalescer.flushNow()
+                return fullText
+            } catch {
+                await coalescer.clear()
+                lastError = error
+                if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+                let emitted = await coalescer.hasReceivedAnyChunk
+                let canRetry = attempt < maxRetries && !emitted && isRetryable(error)
+                if canRetry {
+                    await onRetryStatus?(attempt + 1, maxRetries)
+                    let delay = retryDelaysSeconds[attempt]
+                    try await Task.sleep(for: .seconds(delay))
+                    continue
+                }
+                throw enrichError(error)
+            }
+        }
+
+        throw enrichError(lastError ?? NSError(
+            domain: "AIClient",
+            code: 500,
+            userInfo: [NSLocalizedDescriptionKey: "Không nhận được phản hồi từ máy chủ AI."]
+        ))
+    }
+
+    // MARK: - Gemini
+    private static func callGemini(
+        model: String,
+        apiKey: String,
+        mode: GeminiEndpointMode,
+        depth: AIContextDepth,
+        useStreaming: Bool,
+        systemPrompt: String,
+        history: [AIChatTurn],
+        onChunk: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
+        let methodAction = useStreaming ? "streamGenerateContent" : "generateContent"
+
+        let vertexBase = "https://aiplatform.googleapis.com/v1/publishers/google/models/\(encodedModel):\(methodAction)"
+        let aiStudioBase = "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):\(methodAction)"
+
+        let candidateBases: [String]
+        switch mode {
+        case .vertex: candidateBases = [vertexBase]
+        case .aiStudio: candidateBases = [aiStudioBase]
+        case .auto: candidateBases = apiKey.hasPrefix("AQ.") ? [vertexBase, aiStudioBase] : [aiStudioBase, vertexBase]
+        }
+
+        let safeHistory = sanitizeAlternatingTurns(history)
+        let contents: [[String: Any]] = safeHistory.map { turn in
+            var parts: [[String: Any]] = []
+            if !turn.text.isEmpty {
+                parts.append(["text": turn.text])
+            }
+            for img in turn.images {
+                parts.append([
+                    "inlineData": [
+                        "mimeType": img.mimeType,
+                        "data": img.base64
+                    ]
+                ])
+            }
+            return ["role": turn.isUser ? "user" : "model", "parts": parts]
+        }
+
+        let maxTokens = depth == .deep ? 4096 : 2048
+        let plainBody = try JSONSerialization.data(withJSONObject: [
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "contents": contents,
+            "generationConfig": [
+                "temperature": depth == .deep ? 0.25 : 0.2,
+                "maxOutputTokens": maxTokens
+            ]
+        ] as [String: Any])
+
+        let bodies: [Data]
+        if depth == .fast {
+            let fastBody = try JSONSerialization.data(withJSONObject: [
+                "systemInstruction": ["parts": [["text": systemPrompt]]],
+                "contents": contents,
+                "generationConfig": [
+                    "temperature": 0.2,
+                    "maxOutputTokens": maxTokens,
+                    "thinkingConfig": ["thinkingBudget": 0]
+                ]
+            ] as [String: Any])
+            bodies = [fastBody, plainBody]
+        } else {
+            bodies = [plainBody]
+        }
+
+        var lastError: Error?
+        for (baseIdx, baseStr) in candidateBases.enumerated() {
+            guard var comps = URLComponents(string: baseStr) else { continue }
+            var qItems = [URLQueryItem(name: "key", value: apiKey)]
+            if useStreaming { qItems.insert(URLQueryItem(name: "alt", value: "sse"), at: 0) }
+            comps.queryItems = qItems
+            guard let url = comps.url else { continue }
+
+            for (bodyIdx, payload) in bodies.enumerated() {
+                try Task.checkCancellation()
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 35
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = payload
+
+                do {
+                    if useStreaming {
+                        let (bytes, response) = try await streamSession.bytes(for: req)
+                        try await validateStreamHTTP(response: response, bytes: bytes)
+                        var accumulated = ""
+                        for try await line in bytes.lines {
+                            if Task.isCancelled { throw CancellationError() }
+                            guard line.hasPrefix("data:") else { continue }
+                            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                            guard !jsonStr.isEmpty, jsonStr != "[DONE]",
+                                  let data = jsonStr.data(using: .utf8),
+                                  let text = extractGeminiText(from: data), !text.isEmpty else { continue }
+                            accumulated += text
+                            await onChunk(text)
+                        }
+                        if accumulated.isEmpty && !Task.isCancelled {
+                            throw NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Máy chủ Gemini không trả về nội dung."])
+                        }
+                        return accumulated
+                    } else {
+                        let (data, response) = try await streamSession.data(for: req)
+                        try validateDataHTTP(response: response, data: data)
+                        let text = extractGeminiText(from: data) ?? ""
+                        if !text.isEmpty { await onChunk(text) }
+                        return text
+                    }
+                } catch {
+                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    lastError = error
+                    let code = (error as NSError).code
+                    if code == 400 && bodyIdx + 1 < bodies.count { continue }
+                    break
+                }
+            }
+
+            let code = (lastError as NSError?)?.code ?? 0
+            let canTryNextBase = (baseIdx + 1 < candidateBases.count) && (code == 403 || code == 401 || code == 404 || code == 400)
+            if canTryNextBase && !Task.isCancelled { continue }
+            break
+        }
+
+        throw lastError ?? NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Không kết nối được Google Gemini API."])
+    }
+
+    private static func extractGeminiText(from data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = json["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else { return nil }
+        var out = ""
+        for part in parts {
+            if (part["thought"] as? Bool) == true { continue }
+            if let piece = part["text"] as? String { out += piece }
+        }
+        return out
+    }
+
+    // MARK: - Anthropic Claude
+    private static func callClaude(
+        model: String,
+        apiKey: String,
+        depth: AIContextDepth,
+        useStreaming: Bool,
+        systemPrompt: String,
+        history: [AIChatTurn],
+        onChunk: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        guard let url = URL(string: AIProvider.claude.defaultEndpoint) else {
+            throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "URL Claude không hợp lệ."])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 35
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+        let safeHistory = sanitizeAlternatingTurns(history)
+        let messages: [[String: Any]] = safeHistory.map { turn in
+            if turn.images.isEmpty {
+                return ["role": turn.isUser ? "user" : "assistant", "content": turn.text]
+            }
+            var blocks: [[String: Any]] = turn.images.map { img in
+                [
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": img.mimeType,
+                        "data": img.base64
+                    ]
+                ]
+            }
+            if !turn.text.isEmpty {
+                blocks.append(["type": "text", "text": turn.text])
+            }
+            return ["role": turn.isUser ? "user" : "assistant", "content": blocks]
+        }
+
+        let body: [String: Any] = [
+            "model": model,
+            "max_tokens": depth == .deep ? 4096 : 2048,
+            "stream": useStreaming,
+            "system": systemPrompt,
+            "messages": messages
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        if useStreaming {
+            let (bytes, response) = try await streamSession.bytes(for: req)
+            try await validateStreamHTTP(response: response, bytes: bytes)
+            var accumulated = ""
+            for try await line in bytes.lines {
+                if Task.isCancelled { throw CancellationError() }
+                guard line.hasPrefix("data:") else { continue }
+                let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                guard let data = jsonStr.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (json["type"] as? String) == "content_block_delta",
+                      let delta = json["delta"] as? [String: Any],
+                      let piece = delta["text"] as? String, !piece.isEmpty else { continue }
+                accumulated += piece
+                await onChunk(piece)
+            }
+            return accumulated
+        } else {
+            let (data, response) = try await streamSession.data(for: req)
+            try validateDataHTTP(response: response, data: data)
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let content = json["content"] as? [[String: Any]] {
+                let text = content.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty { await onChunk(text) }
+                return text
+            }
+            return ""
+        }
+    }
+
+    // MARK: - OpenAI-Compatible
+    private static func callOpenAI(
+        endpoint: String,
+        model: String,
+        apiKey: String,
+        depth: AIContextDepth,
+        useStreaming: Bool,
+        systemPrompt: String,
+        history: [AIChatTurn],
+        onChunk: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        guard let url = URL(string: endpoint) else {
+            throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "Endpoint API không hợp lệ."])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 35
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        for turn in sanitizeAlternatingTurns(history) {
+            if turn.images.isEmpty {
+                messages.append(["role": turn.isUser ? "user" : "assistant", "content": turn.text])
+            } else {
+                var parts: [[String: Any]] = []
+                if !turn.text.isEmpty {
+                    parts.append(["type": "text", "text": turn.text])
+                }
+                for img in turn.images {
+                    parts.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64)"]
+                    ])
+                }
+                messages.append(["role": turn.isUser ? "user" : "assistant", "content": parts])
+            }
+        }
+
+        let body: [String: Any] = [
+            "model": model,
+            "stream": useStreaming,
+            "messages": messages,
+            "temperature": depth == .deep ? 0.25 : 0.2
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        if useStreaming {
+            let (bytes, response) = try await streamSession.bytes(for: req)
+            try await validateStreamHTTP(response: response, bytes: bytes)
+            var accumulated = ""
+            for try await line in bytes.lines {
+                if Task.isCancelled { throw CancellationError() }
+                guard line.hasPrefix("data:") else { continue }
+                let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                guard !jsonStr.isEmpty, jsonStr != "[DONE]",
+                      let data = jsonStr.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let choices = json["choices"] as? [[String: Any]],
+                      let delta = choices.first?["delta"] as? [String: Any],
+                      let piece = delta["content"] as? String, !piece.isEmpty else { continue }
+                accumulated += piece
+                await onChunk(piece)
+            }
+            return accumulated
+        } else {
+            let (data, response) = try await streamSession.data(for: req)
+            try validateDataHTTP(response: response, data: data)
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let choices = json["choices"] as? [[String: Any]],
+               let msg = choices.first?["message"] as? [String: Any],
+               let text = msg["content"] as? String {
+                if !text.isEmpty { await onChunk(text) }
+                return text
+            }
+            return ""
+        }
+    }
+
+    // MARK: - Live Key Verification & Model Scanner
+    static func scanModels(
+        provider: AIProvider,
+        apiKey: String,
+        geminiMode: GeminiEndpointMode,
+        customEndpoint: String
+    ) async throws -> ModelScanResult {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            throw NSError(domain: "AIClient", code: 401, userInfo: [NSLocalizedDescriptionKey: "Hãy dán API Key trước khi quét."])
+        }
+
+        if provider == .gemini {
+            let vertexBase = "https://aiplatform.googleapis.com/v1/publishers/google/models"
+            let aiStudioBase = "https://generativelanguage.googleapis.com/v1beta/models"
+            let candidates: [(base: String, label: String)]
+            switch geminiMode {
+            case .vertex: candidates = [(vertexBase, "Vertex AI")]
+            case .aiStudio: candidates = [(aiStudioBase, "AI Studio")]
+            case .auto:
+                candidates = cleanKey.hasPrefix("AQ.")
+                    ? [(vertexBase, "Vertex AI"), (aiStudioBase, "AI Studio")]
+                    : [(aiStudioBase, "AI Studio"), (vertexBase, "Vertex AI")]
+            }
+
+            var lastErr: Error?
+            for candidate in candidates {
+                try Task.checkCancellation()
+                guard var comps = URLComponents(string: candidate.base) else { continue }
+                comps.queryItems = [URLQueryItem(name: "key", value: cleanKey)]
+                guard let url = comps.url else { continue }
+
+                do {
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 15
+                    let (data, response) = try await scanSession.data(for: req)
+                    try validateDataHTTP(response: response, data: data)
+                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let models = json["models"] as? [[String: Any]] {
+                        let rawNames = models.compactMap { item -> String? in
+                            guard let raw = item["name"] as? String else { return nil }
+                            if let methods = item["supportedGenerationMethods"] as? [String],
+                               !methods.contains("generateContent") {
+                                return nil
+                            }
+                            return raw.components(separatedBy: "/").last
+                        }
+                        let filtered = filterChatModels(rawNames, provider: .gemini)
+                        if !filtered.isEmpty {
+                            let picked = pickFastAndDeep(from: filtered, provider: .gemini)
+                            return ModelScanResult(
+                                models: filtered,
+                                recommendedFast: picked.fast,
+                                recommendedDeep: picked.deep,
+                                endpointNote: candidate.label
+                            )
+                        }
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    lastErr = error
+                }
+            }
+            throw enrichError(lastErr ?? NSError(domain: "AIClient", code: 401, userInfo: [NSLocalizedDescriptionKey: "Key không hợp lệ hoặc không có model Gemini khả dụng."]))
+        }
+
+        let modelsEndpoint: String
+        switch provider {
+        case .openai: modelsEndpoint = "https://api.openai.com/v1/models"
+        case .groq: modelsEndpoint = "https://api.groq.com/openai/v1/models"
+        case .deepseek: modelsEndpoint = "https://api.deepseek.com/models"
+        case .grok: modelsEndpoint = "https://api.x.ai/v1/models"
+        case .openrouter: modelsEndpoint = "https://openrouter.ai/api/v1/models"
+        case .claude: modelsEndpoint = "https://api.anthropic.com/v1/models"
+        case .custom:
+            let cleanBase = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = cleanBase.replacingOccurrences(of: "/chat/completions", with: "")
+            modelsEndpoint = stripped.hasSuffix("/") ? "\(stripped)models" : "\(stripped)/models"
+        case .gemini:
+            modelsEndpoint = ""
+        }
+
+        guard let url = URL(string: modelsEndpoint) else {
+            throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "Endpoint quét model không hợp lệ."])
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        if provider == .claude {
+            req.setValue(cleanKey, forHTTPHeaderField: "x-api-key")
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        } else {
+            req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, response) = try await scanSession.data(for: req)
+        try validateDataHTTP(response: response, data: data)
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["data"] as? [[String: Any]] else {
+            throw NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Dữ liệu danh sách model trả về không đúng định dạng."])
+        }
+
+        let rawIDs = list.compactMap { $0["id"] as? String }
+        let filtered = filterChatModels(rawIDs, provider: provider)
+        guard !filtered.isEmpty else {
+            throw NSError(domain: "AIClient", code: 404, userInfo: [NSLocalizedDescriptionKey: "API Key hợp lệ nhưng không có model chat nào khả dụng."])
+        }
+
+        let picked = pickFastAndDeep(from: filtered, provider: provider)
+        return ModelScanResult(
+            models: filtered,
+            recommendedFast: picked.fast,
+            recommendedDeep: picked.deep,
+            endpointNote: nil
+        )
+    }
+
+    private static func filterChatModels(_ raw: [String], provider: AIProvider) -> [String] {
+        let excludedKeywords = [
+            "embedding", "embed", "whisper", "tts", "dall-e", "imagen", "veo",
+            "moderation", "audio", "realtime", "transcribe", "sora", "babbage",
+            "davinci", "aqa", "lyria", "playai", "guard", "vision-preview-only",
+            "speech", "image-gen", "video"
+        ]
+
+        var seen: Set<String> = []
+        let filtered = raw.filter { id in
+            let lower = id.lowercased()
+            guard !seen.contains(id) else { return false }
+            if excludedKeywords.contains(where: { lower.contains($0) }) { return false }
+            switch provider {
+            case .openai:
+                let allowedPrefixes = ["gpt-", "o1", "o3", "o4", "chatgpt-"]
+                guard allowedPrefixes.contains(where: { lower.hasPrefix($0) }) else { return false }
+            case .gemini:
+                guard lower.contains("gemini") || lower.contains("gemma") else { return false }
+            case .claude:
+                guard lower.contains("claude") else { return false }
+            case .grok:
+                guard lower.contains("grok") else { return false }
+            case .deepseek:
+                guard lower.contains("deepseek") else { return false }
+            case .groq, .openrouter, .custom:
+                break
+            }
+            seen.insert(id)
+            return true
+        }
+
+        return filtered.sorted { a, b in
+            let sa = modelRecencyScore(a)
+            let sb = modelRecencyScore(b)
+            if sa != sb { return sa > sb }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+    }
+
+    private static func pickFastAndDeep(from models: [String], provider: AIProvider) -> (fast: String, deep: String) {
+        let fastScore: (String) -> Int = { name in
+            let l = name.lowercased()
+            var score = modelRecencyScore(name)
+            if l.contains("flash-lite") || l.contains("nano") { score += 55 }
+            if l.contains("flash") || l.contains("mini") || l.contains("haiku") || l.contains("instant") { score += 80 }
+            if l.contains("8b") || l.contains("chat") { score += 35 }
+            if provider == .openrouter && l.contains(":free") { score += 90 }
+            if l.contains("pro") || l.contains("opus") || l.contains("reasoner") || l.contains("r1") { score -= 25 }
+            return score
+        }
+
+        let deepScore: (String) -> Int = { name in
+            let l = name.lowercased()
+            var score = modelRecencyScore(name)
+            if l.contains("opus") || l.contains("reasoner") || l.contains("r1") || l.contains("o3") || l.contains("o4") { score += 85 }
+            if l.contains("pro") || l.contains("sonnet") || l.contains("gpt-5") || l.contains("gpt-4.1") || l.contains("120b") || l.contains("70b") { score += 75 }
+            if l.contains("grok-4") || l.contains("grok-3") { score += 65 }
+            if provider == .openrouter && l.contains(":free") { score += 60 }
+            if l.contains("mini") || l.contains("nano") || l.contains("lite") || l.contains("haiku") || l.contains("8b") { score -= 30 }
+            return score
+        }
+
+        let bestFast = models.max(by: { fastScore($0) < fastScore($1) }) ?? models[0]
+        let bestDeep = models.max(by: { deepScore($0) < deepScore($1) }) ?? bestFast
+        return (bestFast, bestDeep)
+    }
+
+    private static func modelRecencyScore(_ id: String) -> Int {
+        let lower = id.lowercased()
+        var score = 0
+        if lower.contains("preview") || lower.contains("exp") { score -= 5 }
+        if lower.contains("latest") { score += 12 }
+        let tokens = lower.components(separatedBy: CharacterSet(charactersIn: "-_/ :"))
+        for token in tokens {
+            if let num = Double(token), num > 0 && num < 100 {
+                score += Int(num * 10)
+            } else if token.hasPrefix("v"), let num = Double(token.dropFirst()), num > 0 && num < 100 {
+                score += Int(num * 10)
+            }
+        }
+        return score
+    }
+
+    private static func validateStreamHTTP(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
+        guard let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) else { return }
+        var errText = ""
+        for try await line in bytes.lines {
+            errText += line
+            if errText.count > 460 { break }
+        }
+        throw NSError(
+            domain: "AIClient",
+            code: http.statusCode,
+            userInfo: [NSLocalizedDescriptionKey: formatHTTPError(code: http.statusCode, rawBody: errText)]
+        )
+    }
+
+    private static func validateDataHTTP(response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) else { return }
+        let errText = String(data: data, encoding: .utf8) ?? ""
+        throw NSError(
+            domain: "AIClient",
+            code: http.statusCode,
+            userInfo: [NSLocalizedDescriptionKey: formatHTTPError(code: http.statusCode, rawBody: String(errText.prefix(460)))]
+        )
+    }
+
+    private static func formatHTTPError(code: Int, rawBody: String) -> String {
+        switch code {
+        case 401: return "API Key không hợp lệ hoặc đã bị thu hồi (401)."
+        case 403: return "API Key không có quyền truy cập model/endpoint này (403). \(rawBody)"
+        case 404: return "Model không tồn tại hoặc key không hỗ trợ model này (404). Hãy bấm Quét lại model."
+        case 429: return "Vượt giới hạn tốc độ / hết hạn mức (429). Đã tự thử lại nhưng máy chủ vẫn bận."
+        case 500...599: return "Máy chủ AI đang quá tải (\(code)). Đã tự thử lại không thành công, hãy bấm Thử lại sau vài giây."
+        default: return "Lỗi API (\(code)): \(rawBody)"
+        }
+    }
+
+    private static func enrichError(_ error: Error) -> Error {
+        let ns = error as NSError
+        let msg = ns.localizedDescription
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorTimedOut:
+                return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Quá thời gian phản hồi sau khi đã thử lại. Hãy kiểm tra mạng hoặc bấm Thử lại."])
+            case NSURLErrorNotConnectedToInternet:
+                return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Thiết bị đang ngoại tuyến. Hãy kiểm tra Wi-Fi hoặc 5G rồi bấm Thử lại."])
+            case NSURLErrorNetworkConnectionLost:
+                return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Kết nối mạng bị ngắt giữa chừng. Hãy bấm Thử lại."])
+            default: break
+            }
+        }
+        if ns.code == 403 && (msg.contains("aiplatform.googleapis.com") || msg.contains("PERMISSION_DENIED")) {
+            return NSError(domain: "AIClient", code: 403, userInfo: [NSLocalizedDescriptionKey: "Dự án Google Cloud chưa bật Vertex AI API (aiplatform.googleapis.com). Hãy đổi Cổng Gemini sang AI Studio hoặc bật Vertex AI trong Google Cloud Console."])
+        }
+        return error
+    }
+}
+
+// MARK: - AI Patch Parser & Executor
+enum AIPatchEngine {
+    static func extractPatch(from text: String) -> (cleanText: String, patch: AIPatchEnvelope?) {
+        let markers = ["```ipa_patch", "```json"]
+        for marker in markers {
+            guard let startRange = text.range(of: marker) else { continue }
+            let afterStart = startRange.upperBound
+            guard let endRange = text.range(of: "```", range: afterStart..<text.endIndex) else { continue }
+            let rawJSON = String(text[afterStart..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = rawJSON.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(AIPatchEnvelope.self, from: data),
+               !decoded.actions.isEmpty {
+                var stripped = text
+                stripped.removeSubrange(startRange.lowerBound..<endRange.upperBound)
+                return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), decoded)
+            }
+        }
+        return (text, nil)
+    }
+
+    static func resolveSafeURL(_ relPath: String, appBundleURL: URL, workspaceRoot: URL) -> URL? {
+        let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty, !clean.contains("..") else { return nil }
+        let candidate = clean.hasPrefix("Payload/")
+            ? workspaceRoot.appendingPathComponent(clean)
+            : appBundleURL.appendingPathComponent(clean)
+        guard candidate.standardizedFileURL.path.hasPrefix(workspaceRoot.standardizedFileURL.path) else { return nil }
+        return candidate
+    }
+
+    static func targetURLs(for actions: [AIPatchAction], appBundleURL: URL, workspaceRoot: URL) -> [URL] {
+        var urls: [URL] = []
+        let infoURL = appBundleURL.appendingPathComponent("Info.plist")
+        for action in actions {
+            switch action.type {
+            case "set_plist", "delete_plist":
+                if !urls.contains(infoURL) { urls.append(infoURL) }
+            case "patch_plist_file", "delete_path", "write_text_file", "replace_in_file":
+                if let p = action.path,
+                   let u = resolveSafeURL(p, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
+                   !urls.contains(u) {
+                    urls.append(u)
+                }
+            default: break
+            }
+        }
+        return urls
+    }
+
+    static func apply(actions: [AIPatchAction], appBundleURL: URL, workspaceRoot: URL) -> [String] {
+        var logs: [String] = []
+        let infoURL = appBundleURL.appendingPathComponent("Info.plist")
+        let fm = FileManager.default
+
+        func convertValue(_ raw: String, type: String?) -> Any {
+            switch (type ?? "string").lowercased() {
+            case "bool", "boolean":
+                return ["true", "1", "yes"].contains(raw.lowercased())
+            case "int", "integer", "number":
+                return Int(raw) ?? 0
+            case "array", "array_string":
+                return raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            default:
+                return raw
+            }
+        }
+
+        for action in actions {
+            switch action.type {
+            case "set_plist":
+                guard let key = action.key, let val = action.value, var dict = PlistHelper.readDict(url: infoURL) else {
+                    logs.append("⚠️ Bỏ qua set_plist (thiếu key/value)")
+                    continue
+                }
+                dict[key] = convertValue(val, type: action.valueType)
+                do {
+                    try PlistHelper.writeDict(dict, to: infoURL)
+                    logs.append("✓ Sửa Info.plist: \(key) = \(val)")
+                } catch {
+                    logs.append("❌ Lỗi ghi Info.plist: \(error.localizedDescription)")
+                }
+
+            case "delete_plist":
+                guard let key = action.key, var dict = PlistHelper.readDict(url: infoURL) else { continue }
+                dict.removeValue(forKey: key)
+                do {
+                    try PlistHelper.writeDict(dict, to: infoURL)
+                    logs.append("✓ Đã xóa key Info.plist: \(key)")
+                } catch {
+                    logs.append("❌ Lỗi xóa key \(key): \(error.localizedDescription)")
+                }
+
+            case "patch_plist_file":
+                guard let rel = action.path,
+                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
+                      let key = action.key,
+                      var dict = PlistHelper.readDict(url: target) else {
+                    logs.append("⚠️ Không đọc được Plist: \(action.path ?? "")")
+                    continue
+                }
+                if let val = action.value {
+                    dict[key] = convertValue(val, type: action.valueType)
+                } else {
+                    dict.removeValue(forKey: key)
+                }
+                do {
+                    try PlistHelper.writeDict(dict, to: target)
+                    logs.append("✓ Sửa \(rel): \(key)")
+                } catch {
+                    logs.append("❌ Lỗi lưu \(rel): \(error.localizedDescription)")
+                }
+
+            case "delete_path":
+                guard let rel = action.path,
+                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot) else {
+                    logs.append("⚠️ Đường dẫn không hợp lệ: \(action.path ?? "")")
+                    continue
+                }
+                if fm.fileExists(atPath: target.path) {
+                    do {
+                        try fm.removeItem(at: target)
+                        logs.append("✓ Đã xóa: \(rel)")
+                    } catch {
+                        logs.append("❌ Lỗi xóa \(rel): \(error.localizedDescription)")
+                    }
+                } else {
+                    logs.append("• Không tồn tại: \(rel)")
+                }
+
+            case "write_text_file":
+                guard let rel = action.path,
+                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
+                      let content = action.content else {
+                    logs.append("⚠️ Thiếu nội dung cho write_text_file")
+                    continue
+                }
+                do {
+                    try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data(content.utf8).write(to: target, options: .atomic)
+                    logs.append("✓ Đã ghi tệp: \(rel)")
+                } catch {
+                    logs.append("❌ Lỗi ghi \(rel): \(error.localizedDescription)")
+                }
+
+            case "replace_in_file":
+                guard let rel = action.path,
+                      let target = resolveSafeURL(rel, appBundleURL: appBundleURL, workspaceRoot: workspaceRoot),
+                      let find = action.find,
+                      let replace = action.replace,
+                      let text = try? String(contentsOf: target, encoding: .utf8) else {
+                    logs.append("⚠️ Không đọc được tệp để thay chuỗi: \(action.path ?? "")")
+                    continue
+                }
+                let updated = text.replacingOccurrences(of: find, with: replace)
+                do {
+                    try Data(updated.utf8).write(to: target, options: .atomic)
+                    logs.append("✓ Đã thay chuỗi trong \(rel)")
+                } catch {
+                    logs.append("❌ Lỗi ghi \(rel): \(error.localizedDescription)")
+                }
+
+            default:
+                logs.append("⚠️ Không hỗ trợ lệnh: \(action.type)")
+            }
+        }
+        return logs
+    }
+}
+
+// MARK: - Native UIKit File Picker & Share Helper
+@MainActor
+final class NativeFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    static let shared = NativeFilePicker()
+
+    private var completion: (([URL]) -> Void)?
+    private weak var activePicker: UIDocumentPickerViewController?
+    private var queuedAllowsMultiple = false
+    private var queuedTypes: [UTType]?
+    private var isPresentationPending = false
+
+    static var supportedTypes: [UTType] {
+        var list: [UTType] = [.item, .data, .content, .archive, .zip, .json, .propertyList, .plainText, .image, .png, .jpeg]
+        for ext in ["ipa", "dylib", "deb", "plist", "mobileprovision", "strings", "xml", "cfg", "lua"] {
+            if let t = UTType(filenameExtension: ext) { list.append(t) }
+        }
+        return list
+    }
+
+    static func dismissKeyboard() {
+        _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private var isPickerOnScreen: Bool {
+        guard let picker = activePicker else { return false }
+        return picker.presentingViewController != nil || picker.isBeingPresented
+    }
+
+    func pick(allowsMultiple: Bool = false, types: [UTType]? = nil, completion: @escaping ([URL]) -> Void) {
+        Self.dismissKeyboard()
+        guard !isPickerOnScreen, !isPresentationPending else { return }
+
+        self.completion = completion
+        queuedAllowsMultiple = allowsMultiple
+        queuedTypes = types
+        isPresentationPending = true
+        attemptPresent(retriesLeft: 8)
+    }
+
+    private func attemptPresent(retriesLeft: Int) {
+        guard let presenter = Self.topViewController() else {
+            let handler = completion
+            completion = nil
+            isPresentationPending = false
+            handler?([])
+            return
+        }
+
+        if Self.isTransitioning(presenter) {
+            guard retriesLeft > 0 else {
+                completion = nil
+                isPresentationPending = false
+                return
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                self?.attemptPresent(retriesLeft: retriesLeft - 1)
+            }
+            return
+        }
+
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: queuedTypes ?? Self.supportedTypes,
+            asCopy: true
+        )
+        picker.delegate = self
+        picker.allowsMultipleSelection = queuedAllowsMultiple
+        picker.shouldShowFileExtensions = true
+        picker.modalPresentationStyle = .formSheet
+        picker.presentationController?.delegate = self
+
+        activePicker = picker
+        isPresentationPending = false
+        presenter.present(picker, animated: true)
+    }
+
+    private static func isTransitioning(_ vc: UIViewController) -> Bool {
+        vc.isBeingPresented || vc.isBeingDismissed || vc.isMovingToParent || vc.isMovingFromParent || vc is UIAlertController
+    }
+
+    nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        Task { @MainActor in
+            let handler = self.completion
+            self.completion = nil
+            self.isPresentationPending = false
+            handler?(urls)
+        }
+    }
+
+    nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        Task { @MainActor in
+            self.completion = nil
+            self.isPresentationPending = false
+        }
+    }
+
+    nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        Task { @MainActor in
+            self.completion = nil
+            self.isPresentationPending = false
+        }
+    }
+
+    static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}
+
+@MainActor
+enum NativeShareHelper {
+    static func share(url: URL) {
+        guard let presenter = NativeFilePicker.topViewController() else { return }
+        let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let pop = vc.popoverPresentationController {
+            pop.sourceView = presenter.view
+            pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
+            pop.permittedArrowDirections = []
+        }
+        presenter.present(vc, animated: true)
+    }
+}
+
+// MARK: - Workspace Value Models & Multi-Level Undo (v6.5)
 struct IPAFileNode: Identifiable, Hashable, Sendable {
     var id: String { url.path }
     let url: URL
@@ -3142,7 +3120,7 @@ struct IPAFileNode: Identifiable, Hashable, Sendable {
 
     var isTextEditable: Bool {
         let ext = url.pathExtension.lowercased()
-        return ["plist", "json", "txt", "xml", "strings", "entitlements", "cfg", "ini", "lua", "js", "html", "css", "md", "yaml", "yml"].contains(ext)
+        return ["plist", "json", "txt", "xml", "strings", "entitlements", "cfg", "ini", "lua", "luau", "js", "html", "css", "md", "yaml", "yml", "swift"].contains(ext)
     }
 
     var isImageFile: Bool {
@@ -3167,6 +3145,14 @@ struct IPAFileNode: Identifiable, Hashable, Sendable {
         if ext == "dylib" || ext == "framework" { return .purple }
         return .secondary
     }
+}
+
+struct SideloadCheckItem: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let detail: String
+    let passed: Bool
+    let isCritical: Bool
 }
 
 struct IPAWorkspaceSummary: Sendable {
@@ -3196,6 +3182,40 @@ struct IPAWorkspaceSummary: Sendable {
     let sha256Short: String
     let iconPath: URL?
     let iconPNGData: Data?
+
+    var sideloadChecklist: [SideloadCheckItem] {
+        var items: [SideloadCheckItem] = []
+        let decrypted = machO?.isEncrypted != true
+        items.append(SideloadCheckItem(
+            id: "fairplay",
+            title: decrypted ? "Binary đã giải mã" : "Binary còn mã hóa FairPlay",
+            detail: decrypted ? "Sẵn sàng inject dylib & ký lại." : "App cài bằng tài khoản khác sẽ crash khi mở.",
+            passed: decrypted,
+            isCritical: true
+        ))
+        items.append(SideloadCheckItem(
+            id: "plugins",
+            title: hasPlugIns ? "Còn \(pluginNames.count) PlugIns" : "Đã sạch PlugIns",
+            detail: hasPlugIns ? "Tài khoản Free Apple ID thường báo lỗi khi ký Extension." : "Không vướng giới hạn App ID phụ.",
+            passed: !hasPlugIns,
+            isCritical: false
+        ))
+        items.append(SideloadCheckItem(
+            id: "devices",
+            title: hasSupportedDevicesLimit ? "Có giới hạn UISupportedDevices" : "Không giới hạn thiết bị",
+            detail: hasSupportedDevicesLimit ? "Nên gỡ để cài được lên mọi iPhone/iPad." : "Tương thích rộng.",
+            passed: !hasSupportedDevicesLimit,
+            isCritical: false
+        ))
+        items.append(SideloadCheckItem(
+            id: "filesharing",
+            title: fileSharingEnabled ? "Đã bật Chia sẻ Tệp" : "Chưa bật Chia sẻ Tệp",
+            detail: fileSharingEnabled ? "Truy cập thư mục Documents từ app Tệp." : "Bật để dễ chép dữ liệu / mod game.",
+            passed: fileSharingEnabled,
+            isCritical: false
+        ))
+        return items
+    }
 }
 
 struct UndoSnapshotEntry: Sendable {
@@ -3204,10 +3224,122 @@ struct UndoSnapshotEntry: Sendable {
     let existedBefore: Bool
 }
 
+struct UndoStep: Identifiable, Sendable {
+    let id: UUID
+    let label: String
+    let stepFolder: URL
+    let entries: [UndoSnapshotEntry]
+}
+
 struct ToastBannerData: Equatable, Sendable {
     let id = UUID()
     let text: String
     let isError: Bool
+}
+
+// MARK: - Persistent Multi-Session Chat Models (v6.5)
+struct PersistedAttachmentMeta: Codable, Sendable {
+    let id: UUID
+    let fileName: String
+    let fileExtension: String
+    let localPath: String
+    let fileSizeBytes: Int64
+    let kind: AttachmentKind
+    let extractedText: String?
+    let summaryNote: String
+}
+
+struct PersistedMessage: Codable, Sendable {
+    let id: UUID
+    let isUser: Bool
+    let text: String
+    let modelBadge: String?
+    let patch: AIPatchEnvelope?
+    let patchApplied: Bool
+    let createdAt: Date
+    let attachments: [PersistedAttachmentMeta]
+}
+
+struct PersistedChatSession: Codable, Identifiable, Sendable {
+    let id: UUID
+    var title: String
+    var updatedAt: Date
+    var messages: [PersistedMessage]
+}
+
+struct ChatSessionSummary: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let title: String
+    let updatedAt: Date
+    let messageCount: Int
+    let preview: String
+}
+
+enum ChatHistoryStorage {
+    private static var sessionsDir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("AIChatSessions_v65", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func fileURL(for id: UUID) -> URL {
+        sessionsDir.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    static func save(_ session: PersistedChatSession) {
+        let url = fileURL(for: session.id)
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(session) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    static func loadAllSummaries() -> [ChatSessionSummary] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var list: [ChatSessionSummary] = []
+
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let session = try? decoder.decode(PersistedChatSession.self, from: data) else { continue }
+            let preview = session.messages.last?.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            list.append(ChatSessionSummary(
+                id: session.id,
+                title: session.title,
+                updatedAt: session.updatedAt,
+                messageCount: session.messages.count,
+                preview: String(preview.prefix(80))
+            ))
+        }
+        return list.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    static func loadSession(id: UUID) -> PersistedChatSession? {
+        let url = fileURL(for: id)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(PersistedChatSession.self, from: data)
+    }
+
+    static func deleteSession(id: UUID) {
+        try? FileManager.default.removeItem(at: fileURL(for: id))
+    }
+
+    static func deleteAllSessions() {
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) {
+            for f in files { try? fm.removeItem(at: f) }
+        }
+    }
 }
 
 // MARK: - Observable Message Model (Chống render lại cả danh sách khi streaming)
@@ -3226,6 +3358,7 @@ final class AIMessage: Identifiable {
     var failedPrompt: String?
     var failedAttachments: [ChatAttachment]
     let attachments: [ChatAttachment]
+    let createdAt: Date
 
     init(
         id: UUID = UUID(),
@@ -3239,7 +3372,8 @@ final class AIMessage: Identifiable {
         waitingSeconds: Int = 0,
         failedPrompt: String? = nil,
         failedAttachments: [ChatAttachment] = [],
-        attachments: [ChatAttachment] = []
+        attachments: [ChatAttachment] = [],
+        createdAt: Date = Date()
     ) {
         self.id = id
         self.isUser = isUser
@@ -3253,6 +3387,67 @@ final class AIMessage: Identifiable {
         self.failedPrompt = failedPrompt
         self.failedAttachments = failedAttachments
         self.attachments = attachments
+        self.createdAt = createdAt
+    }
+
+    func toPersisted() -> PersistedMessage {
+        let metas = attachments.map { att in
+            PersistedAttachmentMeta(
+                id: att.id,
+                fileName: att.fileName,
+                fileExtension: att.fileExtension,
+                localPath: att.localURL.path,
+                fileSizeBytes: att.fileSizeBytes,
+                kind: att.kind,
+                extractedText: att.extractedText,
+                summaryNote: att.summaryNote
+            )
+        }
+        return PersistedMessage(
+            id: id,
+            isUser: isUser,
+            text: text,
+            modelBadge: modelBadge,
+            patch: patch,
+            patchApplied: patchApplied,
+            createdAt: createdAt,
+            attachments: metas
+        )
+    }
+
+    static func fromPersisted(_ p: PersistedMessage) -> AIMessage {
+        let restoredAttachments: [ChatAttachment] = p.attachments.map { meta in
+            let url = URL(fileURLWithPath: meta.localPath)
+            var imgData: Data?
+            var thumbData: Data?
+            if meta.kind == .image, FileManager.default.fileExists(atPath: url.path),
+               let raw = try? Data(contentsOf: url) {
+                imgData = raw
+                thumbData = raw
+            }
+            return ChatAttachment(
+                id: meta.id,
+                fileName: meta.fileName,
+                fileExtension: meta.fileExtension,
+                localURL: url,
+                fileSizeBytes: meta.fileSizeBytes,
+                kind: meta.kind,
+                extractedText: meta.extractedText,
+                imageJPEGData: imgData,
+                imageThumbnailData: thumbData,
+                summaryNote: meta.summaryNote
+            )
+        }
+        return AIMessage(
+            id: p.id,
+            isUser: p.isUser,
+            text: p.text,
+            modelBadge: p.modelBadge,
+            patch: p.patch,
+            patchApplied: p.patchApplied,
+            attachments: restoredAttachments,
+            createdAt: p.createdAt
+        )
     }
 }
 
@@ -3272,9 +3467,9 @@ final class APIConfigStore {
     var contextDepth: AIContextDepth = .fast
     var geminiEndpointMode: GeminiEndpointMode = .auto
     var customEndpoint: String = ""
+    var customSystemInstruction: String = ""
     var useStreaming: Bool = true
 
-    // Cache Keychain trên RAM (không ghi vào UserDefaults)
     private(set) var keyCache: [AIProvider: String] = [:]
     var scannedModelsByProvider: [AIProvider: [String]] = [:]
     var fastModelByProvider: [AIProvider: String] = [:]
@@ -3291,6 +3486,7 @@ final class APIConfigStore {
     private let depthKey = "IPAStudio_v6_Depth"
     private let streamingKey = "IPAStudio_v6_Streaming"
     private let customEndpointKey = "IPAStudio_CustomEndpoint"
+    private let customSystemKey = "IPAStudio_v65_CustomSystem"
     private let scannedModelsKey = "IPAStudio_v6_ScannedModels"
     private let fastModelsKey = "IPAStudio_v6_FastModels"
     private let deepModelsKey = "IPAStudio_v6_DeepModels"
@@ -3312,6 +3508,7 @@ final class APIConfigStore {
             useStreaming = defaults.bool(forKey: streamingKey)
         }
         customEndpoint = defaults.string(forKey: customEndpointKey) ?? ""
+        customSystemInstruction = defaults.string(forKey: customSystemKey) ?? ""
 
         if let data = defaults.data(forKey: scannedModelsKey),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
@@ -3330,7 +3527,6 @@ final class APIConfigStore {
             }
         }
 
-        // Nạp toàn bộ key từ Keychain
         for provider in AIProvider.allCases {
             if let secret = KeychainStore.read(account: provider.rawValue), !secret.isEmpty {
                 keyCache[provider] = secret
@@ -3343,18 +3539,10 @@ final class APIConfigStore {
         }
     }
 
-    // MARK: - Computed Properties
-    var currentAPIKey: String {
-        keyCache[selectedProvider] ?? ""
-    }
+    var currentAPIKey: String { keyCache[selectedProvider] ?? "" }
+    var activeModel: String { model(for: selectedProvider, depth: contextDepth) }
 
-    var activeModel: String {
-        model(for: selectedProvider, depth: contextDepth)
-    }
-
-    func apiKey(for provider: AIProvider) -> String {
-        keyCache[provider] ?? ""
-    }
+    func apiKey(for provider: AIProvider) -> String { keyCache[provider] ?? "" }
 
     func hasKey(for provider: AIProvider) -> Bool {
         !(keyCache[provider] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -3383,7 +3571,6 @@ final class APIConfigStore {
         validationByProvider[provider] ?? (hasKey(for: provider) ? .valid(count: availableModels(for: provider).count, note: nil) : .empty)
     }
 
-    // MARK: - Instant Switching (Always Cancels Running Chat Request)
     func switchProvider(_ provider: AIProvider) {
         guard selectedProvider != provider else { return }
         onCancelActiveChatRequest?()
@@ -3430,12 +3617,16 @@ final class APIConfigStore {
         UserDefaults.standard.set(value, forKey: customEndpointKey)
     }
 
+    func setCustomSystemInstruction(_ value: String) {
+        customSystemInstruction = value
+        UserDefaults.standard.set(value, forKey: customSystemKey)
+    }
+
     func setUseStreaming(_ value: Bool) {
         useStreaming = value
         UserDefaults.standard.set(value, forKey: streamingKey)
     }
 
-    // MARK: - Keychain Save + Auto-Scan on Paste
     func updateAPIKey(_ newValue: String, for provider: AIProvider) {
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let previous = keyCache[provider] ?? ""
@@ -3455,7 +3646,6 @@ final class APIConfigStore {
         keyCache[provider] = trimmed
         KeychainStore.save(trimmed, account: provider.rawValue)
 
-        // Tự động debounce rồi quét model ngay khi người dùng dán hoặc nhập xong key
         debounceTasks[provider]?.cancel()
         let looksLikePaste = abs(trimmed.count - previous.count) >= 10
         let delayMs: UInt64 = looksLikePaste ? 350 : 900
@@ -3495,7 +3685,6 @@ final class APIConfigStore {
                 self.scannedModelsByProvider[provider] = result.models
                 self.persistScannedModels()
 
-                // Nếu model hiện tại không còn trong danh sách hợp lệ thì tự gán cặp Nhanh / Sâu tối ưu
                 if let currentFast = self.fastModelByProvider[provider], result.models.contains(currentFast) {
                     // Giữ lựa chọn tay nếu còn hợp lệ
                 } else {
@@ -3527,9 +3716,7 @@ final class APIConfigStore {
 
     private func persistScannedModels() {
         var raw: [String: [String]] = [:]
-        for (p, list) in scannedModelsByProvider {
-            raw[p.rawValue] = list
-        }
+        for (p, list) in scannedModelsByProvider { raw[p.rawValue] = list }
         if let data = try? JSONEncoder().encode(raw) {
             UserDefaults.standard.set(data, forKey: scannedModelsKey)
         }
@@ -3537,14 +3724,12 @@ final class APIConfigStore {
 
     private func persistModelDict(_ dict: [AIProvider: String], key: String) {
         var raw: [String: String] = [:]
-        for (p, m) in dict {
-            raw[p.rawValue] = m
-        }
+        for (p, m) in dict { raw[p.rawValue] = m }
         UserDefaults.standard.set(raw, forKey: key)
     }
 }
 
-// MARK: - Store 2: IPA Workspace & Off-Main-Thread File Operations
+// MARK: - Store 2: IPA Workspace & Multi-Level Undo Stack (v6.5)
 @Observable
 @MainActor
 final class IPAWorkspaceStore {
@@ -3562,12 +3747,16 @@ final class IPAWorkspaceStore {
     var includeBinaryURLsInAI = false
     var includeEntitlementsInAI = false
     var isScanningBinary = false
-    var canUndo = false
     var iconRefreshID = UUID()
     var compressOnExport: Bool = true
+    private(set) var undoStack: [UndoStep] = []
+
+    var canUndo: Bool { !undoStack.isEmpty }
+    var undoCount: Int { undoStack.count }
+    var latestUndoLabel: String? { undoStack.last?.label }
 
     @ObservationIgnored private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var lastUndoEntries: [UndoSnapshotEntry] = []
+    private let maxUndoSteps = 10
 
     private let compressKey = "IPAStudio_Compress"
     private let lastSourceNameKey = "IPAStudio_v55_LastSource"
@@ -3583,7 +3772,7 @@ final class IPAWorkspaceStore {
     }
 
     nonisolated var undoBackupDir: URL {
-        documentsDir.appendingPathComponent("UndoBackup", isDirectory: true)
+        documentsDir.appendingPathComponent("UndoBackup_v65", isDirectory: true)
     }
 
     nonisolated var exportsDir: URL {
@@ -3596,6 +3785,7 @@ final class IPAWorkspaceStore {
         if UserDefaults.standard.object(forKey: compressKey) != nil {
             compressOnExport = UserDefaults.standard.bool(forKey: compressKey)
         }
+        AttachmentProcessor.cleanupOldCache(olderThanHours: 48)
         Task { await restoreExistingWorkspaceIfNeeded() }
     }
 
@@ -3610,7 +3800,7 @@ final class IPAWorkspaceStore {
             toast = ToastBannerData(text: text, isError: isError)
         }
         toastTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(2600))
+            try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled else { return }
             withAnimation(.snappy) { self?.toast = nil }
         }
@@ -3637,21 +3827,20 @@ final class IPAWorkspaceStore {
             return try? Self.analyzeWorkspace(root: root, sourceName: srcName, originalSize: origSize, shaShort: sha)
         }.value
 
-        if let analyzed {
-            applySummary(analyzed)
-        }
+        if let analyzed { applySummary(analyzed) }
     }
 
-    // MARK: - Async Undo Snapshot
-    nonisolated static func createUndoSnapshot(for targets: [URL], backupDir: URL) -> [UndoSnapshotEntry] {
+    // MARK: - Multi-Level Async Undo Stack (Up to 10 Steps)
+    nonisolated static func createUndoStep(label: String, for targets: [URL], rootBackupDir: URL) -> UndoStep? {
         let fm = FileManager.default
-        try? fm.removeItem(at: backupDir)
-        try? fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        let stepID = UUID()
+        let stepFolder = rootBackupDir.appendingPathComponent(stepID.uuidString, isDirectory: true)
+        try? fm.createDirectory(at: stepFolder, withIntermediateDirectories: true)
 
         var entries: [UndoSnapshotEntry] = []
         for (i, target) in targets.enumerated() {
             if fm.fileExists(atPath: target.path) {
-                let backup = backupDir.appendingPathComponent("bak_\(i)_\(target.lastPathComponent)")
+                let backup = stepFolder.appendingPathComponent("bak_\(i)_\(target.lastPathComponent)")
                 if (try? fm.copyItem(at: target, to: backup)) != nil {
                     entries.append(UndoSnapshotEntry(targetURL: target, backupURL: backup, existedBefore: true))
                 }
@@ -3659,19 +3848,30 @@ final class IPAWorkspaceStore {
                 entries.append(UndoSnapshotEntry(targetURL: target, backupURL: nil, existedBefore: false))
             }
         }
-        return entries
+        guard !entries.isEmpty else {
+            try? fm.removeItem(at: stepFolder)
+            return nil
+        }
+        return UndoStep(id: stepID, label: label, stepFolder: stepFolder, entries: entries)
     }
 
-    func setUndoEntries(_ entries: [UndoSnapshotEntry]) {
-        lastUndoEntries = entries
-        canUndo = !entries.isEmpty
+    func pushUndoStep(_ step: UndoStep?) {
+        guard let step else { return }
+        undoStack.append(step)
+        while undoStack.count > maxUndoSteps {
+            let dropped = undoStack.removeFirst()
+            let folder = dropped.stepFolder
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
     }
 
     func performUndo() {
-        let entries = lastUndoEntries
-        guard !entries.isEmpty else { return }
-        lastUndoEntries = []
-        canUndo = false
+        guard let step = undoStack.popLast() else { return }
+        let entries = step.entries
+        let folder = step.stepFolder
+        let label = step.label
 
         Task {
             await Task.detached(priority: .userInitiated) {
@@ -3685,13 +3885,14 @@ final class IPAWorkspaceStore {
                         try? fm.copyItem(at: backup, to: entry.targetURL)
                     }
                 }
+                try? fm.removeItem(at: folder)
             }.value
 
-            changeLog.insert("↩️ Đã hoàn tác thay đổi gần nhất", at: 0)
+            changeLog.insert("↩️ Hoàn tác: \(label)", at: 0)
             iconRefreshID = UUID()
             refreshWorkspace()
             Haptics.medium()
-            showToast("Đã hoàn tác thay đổi gần nhất")
+            showToast("Đã hoàn tác: \(label)")
         }
     }
 
@@ -3705,6 +3906,7 @@ final class IPAWorkspaceStore {
 
         let sourceName = pickedURL.lastPathComponent
         let destRoot = workspaceDir
+        let ubDir = undoBackupDir
         isBusy = true
         busyTitle = "Đang giải nén \(sourceName)"
         busyProgress = 0.05
@@ -3723,6 +3925,7 @@ final class IPAWorkspaceStore {
                 try await Task.detached(priority: .userInitiated) {
                     let needsScope = pickedURL.startAccessingSecurityScopedResource()
                     defer { if needsScope { pickedURL.stopAccessingSecurityScopedResource() } }
+                    try? FileManager.default.removeItem(at: ubDir)
                     try ZIPArchive.extract(ipaURL: pickedURL, to: destRoot) { prog, fileName in
                         Task { @MainActor [weak self] in
                             self?.busyProgress = prog
@@ -3746,8 +3949,7 @@ final class IPAWorkspaceStore {
                 scannedBinaryURLs = []
                 includeBinaryURLsInAI = false
                 includeEntitlementsInAI = false
-                lastUndoEntries = []
-                canUndo = false
+                undoStack = []
                 iconRefreshID = UUID()
                 changeLog = ["Đã mở gói: \(sourceName)"]
                 isBusy = false
@@ -3883,7 +4085,7 @@ final class IPAWorkspaceStore {
         )
     }
 
-    // MARK: - Mod Tools (All Disk I/O Off Main Thread)
+    // MARK: - Mod Tools (All Disk I/O Off Main Thread + Multi-Level Undo)
     func injectDylibIntoBinary(dylibURL: URL, weakLoad: Bool) {
         guard let sum = summary else { return }
         let execURL = sum.appBundleURL.appendingPathComponent(sum.executableName)
@@ -3891,21 +4093,22 @@ final class IPAWorkspaceStore {
         let backupDir = undoBackupDir
         let appBundle = sum.appBundleURL
         let execName = sum.executableName
+        let dylibName = dylibURL.lastPathComponent
 
         isBusy = true
-        busyTitle = "Đang inject \(dylibURL.lastPathComponent)"
+        busyTitle = "Đang inject \(dylibName)"
         busyProgress = 0.5
         busyDetail = "Ghi lệnh LC_LOAD_DYLIB vào header Mach-O..."
 
         Task {
             do {
-                let (entries, msg) = try await Task.detached(priority: .userInitiated) {
-                    let snaps = Self.createUndoSnapshot(for: [execURL, sigURL], backupDir: backupDir)
+                let (step, msg) = try await Task.detached(priority: .userInitiated) {
+                    let s = Self.createUndoStep(label: "Inject \(dylibName)", for: [execURL, sigURL], rootBackupDir: backupDir)
                     let message = try MachODylibInjector.inject(dylibSourceURL: dylibURL, into: appBundle, executableName: execName, weakLoad: weakLoad)
-                    return (snaps, message)
+                    return (s, message)
                 }.value
 
-                setUndoEntries(entries)
+                pushUndoStep(step)
                 isBusy = false
                 changeLog.insert("✓ \(msg)", at: 0)
                 refreshWorkspace()
@@ -3925,10 +4128,10 @@ final class IPAWorkspaceStore {
         let backupDir = undoBackupDir
 
         Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> (entries: [UndoSnapshotEntry], count: Int, freed: Int64) in
+            let result = await Task.detached(priority: .userInitiated) { () -> (step: UndoStep?, count: Int, freed: Int64) in
                 let targets = LocalizationCleaner.removableURLs(in: appBundle)
-                guard !targets.isEmpty else { return ([], 0, 0) }
-                let snaps = Self.createUndoSnapshot(for: targets, backupDir: backupDir)
+                guard !targets.isEmpty else { return (nil, 0, 0) }
+                let s = Self.createUndoStep(label: "Xóa \(targets.count) ngôn ngữ .lproj", for: targets, rootBackupDir: backupDir)
                 var totalFreed: Int64 = 0
                 var removedCount = 0
                 for url in targets {
@@ -3937,14 +4140,14 @@ final class IPAWorkspaceStore {
                         removedCount += 1
                     }
                 }
-                return (snaps, removedCount, totalFreed)
+                return (s, removedCount, totalFreed)
             }.value
 
             guard result.count > 0 else {
                 showToast("Không có gói ngôn ngữ thừa (.lproj)")
                 return
             }
-            setUndoEntries(result.entries)
+            pushUndoStep(result.step)
             let freedStr = ByteCountFormatter.string(fromByteCount: result.freed, countStyle: .file)
             changeLog.insert("✓ Đã xóa \(result.count) gói ngôn ngữ (giảm \(freedStr))", at: 0)
             refreshWorkspace()
@@ -3960,11 +4163,11 @@ final class IPAWorkspaceStore {
 
         Task {
             do {
-                let entries = try await Task.detached(priority: .userInitiated) {
+                let step = try await Task.detached(priority: .userInitiated) {
                     guard var dict = PlistHelper.readDict(url: infoURL) else {
                         throw ZIPArchiveError.ioFailed("Không đọc được Info.plist")
                     }
-                    let snaps = Self.createUndoSnapshot(for: [infoURL], backupDir: backupDir)
+                    let s = Self.createUndoStep(label: "Sửa Info.plist", for: [infoURL], rootBackupDir: backupDir)
                     dict["CFBundleDisplayName"] = name
                     dict["CFBundleName"] = name
                     dict["CFBundleIdentifier"] = bundleID
@@ -3974,10 +4177,10 @@ final class IPAWorkspaceStore {
                     dict["LSSupportsOpeningDocumentsInPlace"] = fileSharing
                     if removeDeviceLimit { dict.removeValue(forKey: "UISupportedDevices") }
                     try PlistHelper.writeDict(dict, to: infoURL)
-                    return snaps
+                    return s
                 }.value
 
-                setUndoEntries(entries)
+                pushUndoStep(step)
                 changeLog.insert("✓ Đã lưu Info.plist (\(name) • \(bundleID))", at: 0)
                 refreshWorkspace()
                 Haptics.medium()
@@ -3996,15 +4199,15 @@ final class IPAWorkspaceStore {
 
         Task {
             do {
-                let entries = try await Task.detached(priority: .userInitiated) { () -> [UndoSnapshotEntry]? in
+                let step = try await Task.detached(priority: .userInitiated) { () -> UndoStep? in
                     guard FileManager.default.fileExists(atPath: target.path) else { return nil }
-                    let snaps = Self.createUndoSnapshot(for: [target], backupDir: backupDir)
+                    let s = Self.createUndoStep(label: "Xóa \(folderName)", for: [target], rootBackupDir: backupDir)
                     try FileManager.default.removeItem(at: target)
-                    return snaps
+                    return s
                 }.value
 
-                if let entries {
-                    setUndoEntries(entries)
+                if let step {
+                    pushUndoStep(step)
                     changeLog.insert("✓ Đã xóa \(folderName)", at: 0)
                     refreshWorkspace()
                     Haptics.light()
@@ -4023,10 +4226,10 @@ final class IPAWorkspaceStore {
         let backupDir = undoBackupDir
 
         Task {
-            let (entries, note) = await Task.detached(priority: .userInitiated) { () -> ([UndoSnapshotEntry], String) in
+            let (step, note) = await Task.detached(priority: .userInitiated) { () -> (UndoStep?, String) in
                 let fm = FileManager.default
                 let targets = ["PlugIns", "Watch", "_CodeSignature"].map { appBundle.appendingPathComponent($0) } + [infoURL]
-                let snaps = Self.createUndoSnapshot(for: targets, backupDir: backupDir)
+                let s = Self.createUndoStep(label: "Tối ưu Sideload", for: targets, rootBackupDir: backupDir)
 
                 var removed: [String] = []
                 for dir in ["PlugIns", "Watch", "_CodeSignature"] {
@@ -4045,10 +4248,10 @@ final class IPAWorkspaceStore {
                 let text = removed.isEmpty
                     ? "Đã bật FileSharing & gỡ giới hạn thiết bị"
                     : "Đã xóa \(removed.joined(separator: ", ")) & tối ưu Info.plist"
-                return (snaps, text)
+                return (s, text)
             }.value
 
-            setUndoEntries(entries)
+            pushUndoStep(step)
             changeLog.insert("✓ \(note)", at: 0)
             refreshWorkspace()
             Haptics.medium()
@@ -4065,11 +4268,11 @@ final class IPAWorkspaceStore {
 
         Task {
             do {
-                let entries = try await Task.detached(priority: .userInitiated) {
+                let step = try await Task.detached(priority: .userInitiated) {
                     guard var dict = PlistHelper.readDict(url: infoURL) else {
                         throw ZIPArchiveError.ioFailed("Không đọc được Info.plist")
                     }
-                    let snaps = Self.createUndoSnapshot(for: [infoURL], backupDir: backupDir)
+                    let s = Self.createUndoStep(label: "Nhân bản Bundle ID", for: [infoURL], rootBackupDir: backupDir)
                     let currentBID = (dict["CFBundleIdentifier"] as? String) ?? fallbackBID
                     if !currentBID.hasSuffix(".clone") {
                         dict["CFBundleIdentifier"] = currentBID + ".clone"
@@ -4088,10 +4291,10 @@ final class IPAWorkspaceStore {
                         dict["CFBundleURLTypes"] = urlTypes
                     }
                     try PlistHelper.writeDict(dict, to: infoURL)
-                    return snaps
+                    return s
                 }.value
 
-                setUndoEntries(entries)
+                pushUndoStep(step)
                 changeLog.insert("✓ Đã nhân bản Bundle ID & URL Schemes", at: 0)
                 refreshWorkspace()
                 Haptics.medium()
@@ -4109,18 +4312,18 @@ final class IPAWorkspaceStore {
 
         Task {
             do {
-                let entries = try await Task.detached(priority: .userInitiated) {
+                let step = try await Task.detached(priority: .userInitiated) {
                     guard var dict = PlistHelper.readDict(url: infoURL) else {
                         throw ZIPArchiveError.ioFailed("Không đọc được Info.plist")
                     }
-                    let snaps = Self.createUndoSnapshot(for: [infoURL], backupDir: backupDir)
+                    let s = Self.createUndoStep(label: "Giả lập Version 99.9.9", for: [infoURL], rootBackupDir: backupDir)
                     dict["CFBundleShortVersionString"] = "99.9.9"
                     dict["CFBundleVersion"] = "99999"
                     try PlistHelper.writeDict(dict, to: infoURL)
-                    return snaps
+                    return s
                 }.value
 
-                setUndoEntries(entries)
+                pushUndoStep(step)
                 changeLog.insert("✓ Đã giả lập phiên bản 99.9.9 (99999)", at: 0)
                 refreshWorkspace()
                 Haptics.medium()
@@ -4244,6 +4447,44 @@ final class IPAWorkspaceStore {
         return matches
     }
 
+    func createItem(named rawName: String, isDirectory: Bool, in folderURL: URL, onComplete: (@MainActor () -> Void)? = nil) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("/"), !name.contains("..") else {
+            showToast("Tên không hợp lệ", isError: true)
+            return
+        }
+        let target = folderURL.appendingPathComponent(name)
+        let backupDir = undoBackupDir
+
+        Task {
+            do {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: target.path) {
+                        throw ZIPArchiveError.ioFailed("Đã tồn tại \"\(name)\"")
+                    }
+                    let s = Self.createUndoStep(label: "Tạo \(name)", for: [target], rootBackupDir: backupDir)
+                    if isDirectory {
+                        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                    } else {
+                        try Data().write(to: target, options: .atomic)
+                    }
+                    return s
+                }.value
+
+                pushUndoStep(step)
+                changeLog.insert("✓ Tạo \(isDirectory ? "thư mục" : "tệp"): \(name)", at: 0)
+                refreshWorkspace()
+                Haptics.light()
+                showToast("Đã tạo \(name)")
+                onComplete?()
+            } catch {
+                Haptics.error()
+                showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
     func injectFiles(_ urls: [URL], into targetDir: URL, onComplete: (@MainActor () -> Void)? = nil) {
         Task {
             let (added, firstErr) = await Task.detached(priority: .userInitiated) { () -> (Int, String?) in
@@ -4278,14 +4519,14 @@ final class IPAWorkspaceStore {
         let backupDir = undoBackupDir
         Task {
             do {
-                let entries = try await Task.detached(priority: .userInitiated) {
-                    let snaps = Self.createUndoSnapshot(for: [targetURL], backupDir: backupDir)
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = Self.createUndoStep(label: "Thay tệp \(targetURL.lastPathComponent)", for: [targetURL], rootBackupDir: backupDir)
                     let data = try Data(contentsOf: sourceURL)
                     try data.write(to: targetURL, options: .atomic)
-                    return snaps
+                    return s
                 }.value
 
-                setUndoEntries(entries)
+                pushUndoStep(step)
                 changeLog.insert("✓ Đã thay tệp: \(relativePath)", at: 0)
                 iconRefreshID = UUID()
                 refreshWorkspace()
@@ -4320,8 +4561,7 @@ final class IPAWorkspaceStore {
         scannedBinaryURLs = []
         includeBinaryURLsInAI = false
         includeEntitlementsInAI = false
-        lastUndoEntries = []
-        canUndo = false
+        undoStack = []
         changeLog = []
         Task.detached(priority: .utility) {
             try? FileManager.default.removeItem(at: ws)
@@ -4338,7 +4578,8 @@ final class IPAWorkspaceStore {
         pinnedFiles: [String],
         scannedBinaryURLs: [String],
         includeBinaryURLs: Bool,
-        includeEntitlements: Bool
+        includeEntitlements: Bool,
+        customInstruction: String
     ) -> String {
         let ipaContext = buildIPAContext(
             summary: summary,
@@ -4348,8 +4589,11 @@ final class IPAWorkspaceStore {
             includeBinaryURLs: includeBinaryURLs,
             includeEntitlements: includeEntitlements
         )
+        let extra = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extraBlock = extra.isEmpty ? "" : "\n\nYÊU CẦU TÙY CHỈNH CỦA NGƯỜI DÙNG:\n\(extra)"
+
         return """
-        Bạn là chuyên gia iOS Reverse Engineering, IPA Modding và trợ lý phân tích tài liệu trong TueeHub IPA Studio v6. Trả lời tiếng Việt ngắn gọn, rõ ràng, kỹ thuật chuẩn xác.
+        Bạn là chuyên gia iOS Reverse Engineering, IPA Modding và trợ lý phân tích tài liệu/mã nguồn trong TueeHub IPA Studio v6.5. Trả lời tiếng Việt ngắn gọn, rõ ràng, kỹ thuật chuẩn xác. Khi đưa mã nguồn luôn bọc bằng ```ngôn_ngữ để hiển thị đẹp.\(extraBlock)
 
         Dữ liệu IPA hiện tại:
         \(ipaContext)
@@ -4437,17 +4681,23 @@ final class IPAWorkspaceStore {
     }
 }
 
-// MARK: - Store 3: AI Chat & Multi-Format Attachments
+// MARK: - Store 3: AI Chat, Multi-Session Persistence & Multi-Format Attachments (v6.5)
 @Observable
 @MainActor
 final class AIChatStore {
+    var currentSessionID: UUID = UUID()
+    var currentSessionTitle: String = "Cuộc trò chuyện mới"
+    var sessionSummaries: [ChatSessionSummary] = []
+
     var messages: [AIMessage] = []
     var pendingAttachments: [ChatAttachment] = []
+    var draftText: String = ""
     var isAIThinking = false
     var isProcessingAttachments = false
     var attachmentProgress: Double = 0
     var attachmentStatus = ""
     var previewQuickLookItem: QuickLookItem?
+    var streamScrollTick: Int = 0
 
     @ObservationIgnored private let workspace: IPAWorkspaceStore
     @ObservationIgnored private let config: APIConfigStore
@@ -4458,6 +4708,12 @@ final class AIChatStore {
     @ObservationIgnored private var queuedAttachmentSlots = 0
     @ObservationIgnored private var activeImportJobs = 0
 
+    static let maxPendingAttachments = 10
+
+    var pendingEstimatedTokens: Int {
+        pendingAttachments.reduce(0) { $0 + $1.estimatedTokens }
+    }
+
     init(workspace: IPAWorkspaceStore, config: APIConfigStore) {
         self.workspace = workspace
         self.config = config
@@ -4467,19 +4723,161 @@ final class AIChatStore {
         self.config.onNotifyToast = { [weak workspace] text, isError in
             workspace?.showToast(text, isError: isError)
         }
+        Task { await loadSavedSessionsOnLaunch() }
     }
 
-    // MARK: - Attachments Import (NativeFilePicker / PhotosPicker / Drag-Drop / OpenURL)
-    /// Số tệp tối đa được đính kèm cho mỗi tin nhắn.
-    static let maxPendingAttachments = 10
+    // MARK: - Multi-Session Persistence
+    private func loadSavedSessionsOnLaunch() async {
+        let loaded = await Task.detached(priority: .utility) {
+            ChatHistoryStorage.loadAllSummaries()
+        }.value
+        sessionSummaries = loaded
+        if let latest = loaded.first {
+            await switchToSession(id: latest.id, showToast: false)
+        }
+    }
 
+    func refreshSessionList() {
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                ChatHistoryStorage.loadAllSummaries()
+            }.value
+            sessionSummaries = loaded
+        }
+    }
+
+    func startNewSession() {
+        stopAI(silent: true)
+        persistCurrentSession()
+        currentSessionID = UUID()
+        currentSessionTitle = "Cuộc trò chuyện mới"
+        messages = []
+        pendingAttachments = []
+        draftText = ""
+        Haptics.light()
+    }
+
+    func switchToSession(id: UUID, showToast: Bool = true) async {
+        stopAI(silent: true)
+        persistCurrentSession()
+        let loaded = await Task.detached(priority: .userInitiated) {
+            ChatHistoryStorage.loadSession(id: id)
+        }.value
+        guard let session = loaded else { return }
+        currentSessionID = session.id
+        currentSessionTitle = session.title
+        messages = session.messages.map { AIMessage.fromPersisted($0) }
+        pendingAttachments = []
+        if showToast {
+            Haptics.selection()
+        }
+    }
+
+    func deleteSession(id: UUID) {
+        ChatHistoryStorage.deleteSession(id: id)
+        sessionSummaries.removeAll { $0.id == id }
+        if currentSessionID == id {
+            currentSessionID = UUID()
+            currentSessionTitle = "Cuộc trò chuyện mới"
+            messages = []
+            pendingAttachments = []
+        }
+        Haptics.light()
+    }
+
+    func deleteAllSavedSessions() {
+        stopAI(silent: true)
+        ChatHistoryStorage.deleteAllSessions()
+        sessionSummaries = []
+        currentSessionID = UUID()
+        currentSessionTitle = "Cuộc trò chuyện mới"
+        messages = []
+        pendingAttachments = []
+        Haptics.medium()
+        workspace.showToast("Đã xóa toàn bộ lịch sử chat")
+    }
+
+    func exportCurrentSessionMarkdown() {
+        guard !messages.isEmpty else {
+            workspace.showToast("Chưa có nội dung để xuất", isError: true)
+            return
+        }
+        var lines: [String] = ["# \(currentSessionTitle)\n"]
+        let fmt = DateFormatter()
+        fmt.dateStyle = .short
+        fmt.timeStyle = .short
+
+        for msg in messages {
+            let role = msg.isUser ? "## Người dùng" : "## AI (\(msg.modelBadge ?? "Studio"))"
+            lines.append("\(role) — \(fmt.string(from: msg.createdAt))")
+            if !msg.attachments.isEmpty {
+                let names = msg.attachments.map { "`\($0.fileName)` (\($0.formattedSize))" }.joined(separator: ", ")
+                lines.append("> Đính kèm: \(names)")
+            }
+            lines.append(msg.text)
+            lines.append("\n---\n")
+        }
+
+        let content = lines.joined(separator: "\n")
+        let safeTitle = currentSessionTitle
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+            .prefix(32)
+        let outURL = AttachmentProcessor.cacheDirectory
+            .appendingPathComponent("Chat_\(safeTitle).md")
+        do {
+            try Data(content.utf8).write(to: outURL, options: .atomic)
+            Haptics.success()
+            NativeShareHelper.share(url: outURL)
+        } catch {
+            workspace.showToast("Không xuất được hội thoại", isError: true)
+        }
+    }
+
+    private func persistCurrentSession() {
+        let finishedMessages = messages.filter { !$0.isStreaming }
+        guard !finishedMessages.isEmpty else { return }
+
+        if currentSessionTitle == "Cuộc trò chuyện mới",
+           let firstUser = finishedMessages.first(where: { $0.isUser }) {
+            let clean = firstUser.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                currentSessionTitle = String(clean.prefix(42))
+            } else if let firstAtt = firstUser.attachments.first {
+                currentSessionTitle = "Phân tích \(firstAtt.fileName)"
+            }
+        }
+
+        let session = PersistedChatSession(
+            id: currentSessionID,
+            title: currentSessionTitle,
+            updatedAt: Date(),
+            messages: finishedMessages.map { $0.toPersisted() }
+        )
+        ChatHistoryStorage.save(session)
+
+        let preview = finishedMessages.last?.text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let summary = ChatSessionSummary(
+            id: session.id,
+            title: session.title,
+            updatedAt: session.updatedAt,
+            messageCount: session.messages.count,
+            preview: String(preview.prefix(80))
+        )
+        sessionSummaries.removeAll { $0.id == session.id }
+        sessionSummaries.insert(summary, at: 0)
+    }
+
+    // MARK: - Attachments Import (Files / Photos / Clipboard / Drag-Drop)
     private struct SlotReservation {
         let accepted: Int
         let wasTrimmed: Bool
     }
 
-    /// Giữ chỗ trong khay (tối đa `maxPendingAttachments`), đã tính cả các tệp đang xếp hàng xử lý.
-    /// Nếu vượt quá, chỉ nhận đủ phần còn trống và hiện toast thân thiện.
     private func reserveAttachmentSlots(requested: Int) -> SlotReservation {
         let free = max(0, Self.maxPendingAttachments - pendingAttachments.count - queuedAttachmentSlots)
         let accepted = min(requested, free)
@@ -4492,7 +4890,6 @@ final class AIChatStore {
         return SlotReservation(accepted: accepted, wasTrimmed: trimmed)
     }
 
-    /// Đánh dấu bắt đầu một đợt import (cộng dồn, không hủy đợt đang chạy). Trả về "thế hệ" hiện tại của khay.
     private func beginImportJob(status: String) -> Int {
         activeImportJobs += 1
         isProcessingAttachments = true
@@ -4516,7 +4913,6 @@ final class AIChatStore {
         attachmentStatus = note
     }
 
-    /// Kết thúc xử lý 1 tệp: nhả chỗ đã giữ và (nếu khay vẫn còn hợp lệ) cộng dồn vào `pendingAttachments`.
     private func settleImportedFile(_ attachment: ChatAttachment?, generation: Int) -> Bool {
         let isCurrent = generation == importGeneration
         if isCurrent {
@@ -4558,12 +4954,58 @@ final class AIChatStore {
         } else if added > 0 {
             Haptics.light()
             let base = "Đã đính kèm \(added) \(noun)"
-            workspace.showToast(wasTrimmed ? "\(base) • Tối đa \(Self.maxPendingAttachments) tệp mỗi lần gửi" : base)
+            workspace.showToast(wasTrimmed ? "\(base) • Tối đa \(Self.maxPendingAttachments) tệp" : base)
         }
     }
 
-    /// Import tệp từ URL. Mỗi đợt được xếp hàng nối tiếp đợt trước và cộng dồn vào khay;
-    /// việc đọc/giải mã chạy hoàn toàn trong `Task.detached` nên không chặn người dùng gõ chữ.
+    func importFromClipboard() {
+        let pb = UIPasteboard.general
+        if let img = pb.image {
+            importDroppedImage(img, suggestedName: "Clipboard_\(Int(Date().timeIntervalSince1970) % 10000).jpg")
+            return
+        }
+        if let str = pb.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            if str.count < 240 && !str.contains("\n") {
+                draftText = draftText.isEmpty ? str : "\(draftText) \(str)"
+                Haptics.light()
+                workspace.showToast("Đã dán vào ô chat")
+                return
+            }
+            let reservation = reserveAttachmentSlots(requested: 1)
+            guard reservation.accepted > 0 else { return }
+            let generation = beginImportJob(status: "Đang tạo tệp từ Clipboard...")
+            let previous = attachmentTask
+            let suggestedExt = (str.hasPrefix("{") || str.hasPrefix("[")) ? "json"
+                : (str.contains("<?xml") || str.contains("<plist")) ? "plist" : "txt"
+            let fileName = "Clipboard_\(Int(Date().timeIntervalSince1970) % 10000).\(suggestedExt)"
+
+            attachmentTask = Task { [weak self] in
+                await previous?.value
+                guard let self else { return }
+                self.startImportJobUI(generation: generation, status: "Đang đóng gói văn bản Clipboard...")
+                var added = 0
+                var lastErr: String?
+                do {
+                    let att = try await AttachmentProcessor.processPastedText(str, suggestedName: fileName)
+                    if self.settleImportedFile(att, generation: generation) { added = 1 }
+                } catch {
+                    _ = self.settleImportedFile(nil, generation: generation)
+                    lastErr = error.localizedDescription
+                }
+                self.finishImportJob(
+                    generation: generation,
+                    unsettled: 0,
+                    added: added,
+                    wasTrimmed: false,
+                    noun: "tệp từ Clipboard",
+                    lastError: lastErr
+                )
+            }
+            return
+        }
+        workspace.showToast("Clipboard đang trống", isError: true)
+    }
+
     func importAttachments(from urls: [URL]) {
         guard !urls.isEmpty else { return }
         let reservation = reserveAttachmentSlots(requested: urls.count)
@@ -4619,8 +5061,6 @@ final class AIChatStore {
         }
     }
 
-    /// Import nhiều ảnh từ `PhotosPicker`: tải từng ảnh bất đồng bộ dưới dạng `Data`,
-    /// rồi giải mã/resize/tạo thumbnail trong `Task.detached` (chỉ truyền `Data`, không truyền `UIImage`).
     func importPhotoPickerItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
         let reservation = reserveAttachmentSlots(requested: items.count)
@@ -4705,9 +5145,7 @@ final class AIChatStore {
             var lastError: String?
             do {
                 let att = try await AttachmentProcessor.processImage(image, suggestedName: suggestedName)
-                if self.settleImportedFile(att, generation: generation) {
-                    added = 1
-                }
+                if self.settleImportedFile(att, generation: generation) { added = 1 }
             } catch {
                 _ = self.settleImportedFile(nil, generation: generation)
                 if !(error is CancellationError) {
@@ -4731,7 +5169,6 @@ final class AIChatStore {
         Haptics.light()
     }
 
-    /// Xóa nhanh toàn bộ khay đính kèm (kể cả các đợt đang xử lý dở) kèm haptic nhẹ.
     func clearPendingAttachments() {
         guard !pendingAttachments.isEmpty || isProcessingAttachments else { return }
         importGeneration += 1
@@ -4745,16 +5182,40 @@ final class AIChatStore {
     }
 
     func openQuickLook(url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            workspace.showToast("Tệp tạm đã được dọn dẹp", isError: true)
+            return
+        }
         previewQuickLookItem = QuickLookItem(url: url)
     }
 
-    // MARK: - Chat Sending with Task.cancel, Off-Main Context Build & Coalesced Streaming
+    // MARK: - Edit & Resend / Regenerate
+    func editUserMessage(id: UUID) {
+        guard let idx = messages.firstIndex(where: { $0.id == id && $0.isUser }) else { return }
+        stopAI(silent: true)
+        let target = messages[idx]
+        draftText = target.text
+        pendingAttachments = target.attachments
+        messages.removeSubrange(idx..<messages.count)
+        Haptics.light()
+    }
+
+    func regenerateResponse(forAssistantMessageID id: UUID) {
+        guard let idx = messages.firstIndex(where: { $0.id == id && !$0.isUser }) else { return }
+        guard let prevUserIdx = messages[..<idx].lastIndex(where: { $0.isUser }) else { return }
+        let userMsg = messages[prevUserIdx]
+        stopAI(silent: true)
+        messages.removeSubrange(idx..<messages.count)
+        Haptics.light()
+        sendMessage(userMsg.text, overrideAttachments: userMsg.attachments, appendUserBubble: false)
+    }
+
+    // MARK: - Chat Sending
     func sendMessage(_ prompt: String, overrideAttachments: [ChatAttachment]? = nil, appendUserBubble: Bool = true) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeAttachments = overrideAttachments ?? pendingAttachments
         guard !trimmed.isEmpty || !activeAttachments.isEmpty else { return }
 
-        // Luôn hủy request đang chạy trước khi bắt đầu request mới
         stopAI(silent: true)
 
         if overrideAttachments == nil {
@@ -4771,7 +5232,6 @@ final class AIChatStore {
 
         let effectivePrompt = trimmed.isEmpty ? "Hãy phân tích các tệp đính kèm này." : trimmed
 
-        // Chụp snapshot bất biến trước khi đẩy xuống nền
         let provider = config.selectedProvider
         let activeModel = config.activeModel
         let key = config.currentAPIKey
@@ -4779,6 +5239,7 @@ final class AIChatStore {
         let endpoint = config.customEndpoint
         let depth = config.contextDepth
         let streaming = config.useStreaming
+        let customInstruction = config.customSystemInstruction
 
         let summarySnapshot = workspace.summary
         let pinnedSnapshot = workspace.pinnedFilesForAI
@@ -4788,7 +5249,7 @@ final class AIChatStore {
 
         let historySnapshots: [(isUser: Bool, text: String, attachments: [ChatAttachment])] = messages
             .filter { $0.failedPrompt == nil }
-            .suffix(8)
+            .suffix(10)
             .map { ($0.isUser, $0.text, $0.attachments) }
 
         let replyMsg = AIMessage(
@@ -4803,7 +5264,6 @@ final class AIChatStore {
         isAIThinking = true
         Haptics.light()
 
-        // Timer chỉ cập nhật trên đúng 1 bubble đang chờ phản hồi đầu tiên
         waitTimerTask?.cancel()
         waitTimerTask = Task { [weak replyMsg] in
             while !Task.isCancelled {
@@ -4816,7 +5276,6 @@ final class AIChatStore {
         aiStreamTask = Task { [weak self, weak replyMsg] in
             guard let self, let replyMsg else { return }
             do {
-                // Dựng system prompt + mã hóa ảnh base64 hoàn toàn ngoài Main Thread
                 let (sysPrompt, turns) = await Task.detached(priority: .userInitiated) {
                     let promptStr = IPAWorkspaceStore.buildSystemPrompt(
                         summary: summarySnapshot,
@@ -4824,7 +5283,8 @@ final class AIChatStore {
                         pinnedFiles: pinnedSnapshot,
                         scannedBinaryURLs: urlsSnapshot,
                         includeBinaryURLs: includeURLs,
-                        includeEntitlements: includeEnt
+                        includeEntitlements: includeEnt,
+                        customInstruction: customInstruction
                     )
                     let builtTurns: [AIChatTurn] = historySnapshots.map { item in
                         var fullText = item.text
@@ -4869,6 +5329,7 @@ final class AIChatStore {
                         await MainActor.run {
                             replyMsg.statusNote = nil
                             replyMsg.text += batch
+                            self.streamScrollTick &+= 1
                         }
                     }
                 )
@@ -4884,6 +5345,8 @@ final class AIChatStore {
                 replyMsg.text = parsed.cleanText.isEmpty ? (parsed.patch?.summary ?? "Đã hoàn tất.") : parsed.cleanText
                 replyMsg.patch = parsed.patch
                 self.isAIThinking = false
+                self.streamScrollTick &+= 1
+                self.persistCurrentSession()
                 Haptics.light()
             } catch {
                 self.waitTimerTask?.cancel()
@@ -4893,6 +5356,7 @@ final class AIChatStore {
                     if replyMsg.text.isEmpty {
                         replyMsg.text = "Đã dừng."
                     }
+                    self.persistCurrentSession()
                 } else {
                     replyMsg.text = "❌ \(error.localizedDescription)"
                     replyMsg.failedPrompt = effectivePrompt
@@ -4933,8 +5397,13 @@ final class AIChatStore {
 
     func clearChat() {
         stopAI(silent: true)
+        ChatHistoryStorage.deleteSession(id: currentSessionID)
+        sessionSummaries.removeAll { $0.id == currentSessionID }
+        currentSessionID = UUID()
+        currentSessionTitle = "Cuộc trò chuyện mới"
         messages.removeAll()
         pendingAttachments.removeAll()
+        draftText = ""
         Haptics.light()
     }
 
@@ -4947,26 +5416,28 @@ final class AIChatStore {
         let appBundle = sum.appBundleURL
         let wsRoot = sum.workspaceRoot
         let backupDir = workspace.undoBackupDir
+        let patchLabel = patch.summary ?? "AI Patch (\(actions.count) bước)"
 
         Task {
-            let (entries, logs) = await Task.detached(priority: .userInitiated) {
+            let (step, logs) = await Task.detached(priority: .userInitiated) {
                 let targets = AIPatchEngine.targetURLs(for: actions, appBundleURL: appBundle, workspaceRoot: wsRoot)
-                let snaps = IPAWorkspaceStore.createUndoSnapshot(for: targets, backupDir: backupDir)
+                let s = IPAWorkspaceStore.createUndoStep(label: patchLabel, for: targets, rootBackupDir: backupDir)
                 let outputLogs = AIPatchEngine.apply(actions: actions, appBundleURL: appBundle, workspaceRoot: wsRoot)
-                return (snaps, outputLogs)
+                return (s, outputLogs)
             }.value
 
-            workspace.setUndoEntries(entries)
+            workspace.pushUndoStep(step)
             msg.patchApplied = true
             for l in logs.reversed() { workspace.changeLog.insert(l, at: 0) }
             workspace.refreshWorkspace()
+            persistCurrentSession()
             Haptics.success()
             workspace.showToast("Đã áp dụng \(actions.count) thay đổi vào IPA")
         }
     }
 }
 
-// MARK: - Universal Drag & Drop Transferable (Hỗ trợ kéo thả mọi loại file từ app Tệp/Ảnh)
+// MARK: - Universal Drag & Drop Transferable
 struct DroppedFileTransfer: Transferable, Sendable {
     let copiedURL: URL
 
@@ -4983,41 +5454,266 @@ struct DroppedFileTransfer: Transferable, Sendable {
         }
     }
 }
+// MARK: - Markdown & Code Block Parser (Hỗ trợ cả khi đang Streaming)
+enum MessageContentBlock: Identifiable, Sendable {
+    case text(id: Int, content: String)
+    case code(id: Int, language: String, content: String)
 
-// MARK: - Tab 2: AI Studio (v6 Liquid Glass, Streaming mượt, Đa định dạng file & QuickLook)
+    var id: Int {
+        switch self {
+        case .text(let id, _): return id
+        case .code(let id, _, _): return id
+        }
+    }
+}
+
+enum MarkdownBlockParser {
+    static func parse(_ raw: String) -> [MessageContentBlock] {
+        guard raw.contains("```") else {
+            return [.text(id: 0, content: raw)]
+        }
+
+        let lines = raw.components(separatedBy: "\n")
+        var blocks: [MessageContentBlock] = []
+        var currentText: [String] = []
+        var currentCode: [String] = []
+        var currentLang = ""
+        var inCode = false
+        var nextID = 0
+
+        func flushText() {
+            let joined = currentText.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !joined.isEmpty {
+                blocks.append(.text(id: nextID, content: joined))
+                nextID += 1
+            }
+            currentText.removeAll(keepingCapacity: true)
+        }
+
+        func flushCode() {
+            let joined = currentCode.joined(separator: "\n")
+            blocks.append(.code(id: nextID, language: currentLang, content: joined))
+            nextID += 1
+            currentCode.removeAll(keepingCapacity: true)
+            currentLang = ""
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    flushCode()
+                    inCode = false
+                } else {
+                    flushText()
+                    currentLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    inCode = true
+                }
+            } else if inCode {
+                currentCode.append(line)
+            } else {
+                currentText.append(line)
+            }
+        }
+
+        if inCode {
+            flushCode()
+        } else {
+            flushText()
+        }
+
+        return blocks.isEmpty ? [.text(id: 0, content: raw)] : blocks
+    }
+}
+
+// MARK: - Rich Markdown + Copyable Code Block Renderer
+private struct RichMessageContentView: View {
+    let text: String
+    let isUser: Bool
+    let onCopyCode: (String) -> Void
+
+    private var blocks: [MessageContentBlock] {
+        isUser ? [.text(id: 0, content: text)] : MarkdownBlockParser.parse(text)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                switch block {
+                case .text(_, let content):
+                    inlineMarkdownText(content)
+                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                case .code(_, let language, let code):
+                    CodeBlockCard(
+                        language: language,
+                        code: code,
+                        onCopy: { onCopyCode(code) }
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineMarkdownText(_ raw: String) -> some View {
+        if !isUser,
+           let attributed = try? AttributedString(
+               markdown: raw,
+               options: AttributedString.MarkdownParsingOptions(
+                   interpretedSyntax: .inlineOnlyPreservingWhitespace
+               )
+           ) {
+            Text(attributed)
+        } else {
+            Text(raw)
+        }
+    }
+}
+
+private struct CodeBlockCard: View {
+    let language: String
+    let code: String
+    let onCopy: () -> Void
+
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(language.isEmpty ? "CODE" : language.uppercased())
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    onCopy()
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.4))
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(copied ? "Đã copy" : "Copy")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(copied ? .green : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.05))
+
+            Divider().opacity(0.4)
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6)
+        }
+    }
+}
+
+// MARK: - Quick Prompt Suggestions
+private struct QuickPromptItem: Identifiable {
+    let id = UUID()
+    let icon: String
+    let title: String
+    let prompt: String
+}
+
+// MARK: - Tab 2: AI Studio v6.5 (Unified Expanding Composer + Multi-Session + Smart Auto-Scroll)
 struct AIStudioTab: View {
     let workspace: IPAWorkspaceStore
     let config: APIConfigStore
     let chat: AIChatStore
 
     @State private var showModelPicker = false
+    @State private var showHistorySheet = false
     @State private var showPhotoPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isDropTargeted = false
+    @State private var isNearBottom = true
     @Namespace private var glassNamespace
+
+    private var quickPrompts: [QuickPromptItem] {
+        if let sum = workspace.summary {
+            return [
+                QuickPromptItem(
+                    icon: "stethoscope",
+                    title: "Kiểm tra Sideload",
+                    prompt: "Phân tích toàn diện IPA \(sum.displayName) hiện tại: có vấn đề gì khi Sideload bằng Free Apple ID không và đề xuất patch tối ưu."
+                ),
+                QuickPromptItem(
+                    icon: "wand.and.stars",
+                    title: "Tối ưu Info.plist",
+                    prompt: "Bật UIFileSharingEnabled, gỡ giới hạn UISupportedDevices và xóa thư mục PlugIns/Watch bằng ipa_patch."
+                ),
+                QuickPromptItem(
+                    icon: "doc.on.doc",
+                    title: "Nhân bản App",
+                    prompt: "Đổi Bundle ID và tên hiển thị của \(sum.displayName) để cài song song với bản gốc (Clone), xuất khối ipa_patch."
+                ),
+                QuickPromptItem(
+                    icon: "shield.lefthalf.filled",
+                    title: "Soi Mach-O & Dylib",
+                    prompt: "Phân tích kiến trúc Mach-O, trạng thái FairPlay, các dylib đang nhúng và rủi ro bảo mật của ứng dụng này."
+                )
+            ]
+        } else {
+            return [
+                QuickPromptItem(
+                    icon: "doc.text.magnifyingglass",
+                    title: "Phân tích tệp / PDF",
+                    prompt: "Hãy tóm tắt các điểm quan trọng nhất và trích xuất cấu trúc chính từ tệp tôi sắp đính kèm."
+                ),
+                QuickPromptItem(
+                    icon: "chevron.left.forwardslash.chevron.right",
+                    title: "Debug mã nguồn",
+                    prompt: "Kiểm tra lỗi logic, tối ưu hiệu năng và giải thích chi tiết đoạn mã nguồn tôi cung cấp."
+                ),
+                QuickPromptItem(
+                    icon: "wrench.and.screwdriver",
+                    title: "Hỏi kỹ thuật IPA",
+                    prompt: "Hướng dẫn nhanh cách chuẩn bị file .ipa và inject .dylib an toàn để sideload không bị crash."
+                )
+            ]
+        }
+    }
+
+    private var hasPinnedContext: Bool {
+        workspace.summary != nil && (
+            !workspace.pinnedFilesForAI.isEmpty
+            || workspace.includeEntitlementsInAI
+            || (workspace.includeBinaryURLsInAI && !workspace.scannedBinaryURLs.isEmpty)
+        )
+    }
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
-                ZStack {
+                ZStack(alignment: .bottomTrailing) {
                     if chat.messages.isEmpty {
-                        ContentUnavailableView {
-                            Label("AI Studio v6", systemImage: "sparkles")
-                        } description: {
-                            Text(
-                                workspace.summary == nil
-                                ? "Đặt câu hỏi hoặc đính kèm ảnh, PDF, mã nguồn, DOCX, XLSX, PPTX, ZIP."
-                                : "Đang gắn với \(workspace.summary?.displayName ?? "IPA"). Kéo thả hoặc bấm + để đính kèm tệp."
-                            )
-                        } actions: {
-                            Button {
-                                openFilePicker()
-                            } label: {
-                                Label("Đính kèm tệp", systemImage: "paperclip")
-                            }
-                            .buttonStyle(.glass)
-                            .buttonBorderShape(.capsule)
-                        }
+                        emptyStateView
                     } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 14) {
@@ -5025,10 +5721,13 @@ struct AIStudioTab: View {
                                     AIMessageBubble(
                                         message: msg,
                                         canApplyPatch: workspace.summary != nil,
+                                        isAIThinking: chat.isAIThinking,
                                         onApply: { chat.applyAIPatch(messageID: msg.id) },
                                         onRetry: { chat.retryFailedMessage(id: msg.id) },
-                                        onCopy: {
-                                            UIPasteboard.general.string = msg.text
+                                        onRegenerate: { chat.regenerateResponse(forAssistantMessageID: msg.id) },
+                                        onEditUser: { chat.editUserMessage(id: msg.id) },
+                                        onCopy: { textToCopy in
+                                            UIPasteboard.general.string = textToCopy
                                             Haptics.light()
                                             workspace.showToast("Đã sao chép")
                                         },
@@ -5041,17 +5740,53 @@ struct AIStudioTab: View {
                                 }
 
                                 Color.clear
-                                    .frame(height: 1)
+                                    .frame(height: 6)
                                     .id("chatBottomAnchor")
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                         }
                         .scrollDismissesKeyboard(.interactively)
+                        .onScrollGeometryChange(for: Bool.self) { geo in
+                            let distanceFromBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
+                            return distanceFromBottom < 90
+                        } action: { _, near in
+                            if isNearBottom != near {
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    isNearBottom = near
+                                }
+                            }
+                        }
                         .onChange(of: chat.messages.count) {
-                            withAnimation(.easeOut(duration: 0.2)) {
+                            isNearBottom = true
+                            withAnimation(.easeOut(duration: 0.22)) {
                                 proxy.scrollTo("chatBottomAnchor", anchor: .bottom)
                             }
+                        }
+                        .onChange(of: chat.streamScrollTick) {
+                            guard isNearBottom else { return }
+                            proxy.scrollTo("chatBottomAnchor", anchor: .bottom)
+                        }
+
+                        if !isNearBottom {
+                            Button {
+                                Haptics.light()
+                                isNearBottom = true
+                                withAnimation(.snappy) {
+                                    proxy.scrollTo("chatBottomAnchor", anchor: .bottom)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 34, height: 34)
+                            }
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.circle)
+                            .padding(.trailing, 16)
+                            .padding(.bottom, 10)
+                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                            .accessibilityLabel("Cuộn xuống tin nhắn mới nhất")
                         }
                     }
 
@@ -5081,35 +5816,57 @@ struct AIStudioTab: View {
                     }
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    AIStudioHeaderBar(
-                        config: config,
-                        glassNamespace: glassNamespace,
-                        onOpenModelPicker: {
-                            Haptics.light()
-                            showModelPicker = true
+                    VStack(spacing: 4) {
+                        AIStudioHeaderBar(
+                            config: config,
+                            glassNamespace: glassNamespace,
+                            onOpenModelPicker: {
+                                Haptics.light()
+                                showModelPicker = true
+                            }
+                        )
+
+                        if hasPinnedContext {
+                            AIPinnedContextBar(workspace: workspace)
+                                .transition(.move(edge: .top).combined(with: .opacity))
                         }
-                    )
+                    }
+                    .animation(.snappy, value: hasPinnedContext)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     AIStudioComposerBar(
                         chat: chat,
-                        glassNamespace: glassNamespace,
                         onPickFiles: { openFilePicker() },
-                        onPickPhotos: { openPhotoPicker() }
+                        onPickPhotos: { openPhotoPicker() },
+                        onPasteClipboard: {
+                            Haptics.light()
+                            chat.importFromClipboard()
+                        }
                     )
                 }
             }
-            .navigationTitle("AI Studio")
+            .navigationTitle(chat.messages.isEmpty ? "AI Studio" : chat.currentSessionTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.light()
+                        chat.refreshSessionList()
+                        showHistorySheet = true
+                    } label: {
+                        Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                    }
+                    .accessibilityLabel("Lịch sử phiên chat")
+                }
+
                 if !chat.messages.isEmpty {
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
-                            chat.clearChat()
+                            chat.startNewSession()
                         } label: {
-                            Image(systemName: "trash")
+                            Image(systemName: "square.and.pencil")
                         }
-                        .accessibilityLabel("Xóa lịch sử trò chuyện")
+                        .accessibilityLabel("Phiên chat mới")
                     }
                 }
 
@@ -5120,22 +5877,41 @@ struct AIStudioTab: View {
                         } label: {
                             Image(systemName: "arrow.uturn.backward")
                         }
-                        .accessibilityLabel("Hoàn tác")
+                        .accessibilityLabel("Hoàn tác (\(workspace.undoCount))")
                     }
                     ToolbarSpacer(.fixed, placement: .topBarTrailing)
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Haptics.light()
-                        showModelPicker = true
+                    Menu {
+                        Button {
+                            Haptics.light()
+                            showModelPicker = true
+                        } label: {
+                            Label("Chọn Model & API Key", systemImage: "slider.horizontal.3")
+                        }
+
+                        if !chat.messages.isEmpty {
+                            Button {
+                                chat.exportCurrentSessionMarkdown()
+                            } label: {
+                                Label("Xuất hội thoại (.md)", systemImage: "square.and.arrow.up")
+                            }
+
+                            Divider()
+
+                            Button(role: .destructive) {
+                                chat.clearChat()
+                            } label: {
+                                Label("Xóa phiên hiện tại", systemImage: "trash")
+                            }
+                        }
                     } label: {
-                        Image(systemName: "slider.horizontal.3")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .accessibilityLabel("Chọn model AI")
+                    .accessibilityLabel("Tùy chọn AI Studio")
                 }
             }
-            // PhotosPicker gắn ở View ngoài (không nằm trong Menu / safeAreaInset) để luôn hiện ổn định trên iOS
             .photosPicker(
                 isPresented: $showPhotoPicker,
                 selection: $selectedPhotoItems,
@@ -5150,6 +5926,9 @@ struct AIStudioTab: View {
             .sheet(isPresented: $showModelPicker) {
                 AIModelSelectorSheet(config: config)
             }
+            .sheet(isPresented: $showHistorySheet) {
+                ChatHistorySheet(chat: chat)
+            }
             .sheet(item: Bindable(chat).previewQuickLookItem) { item in
                 QuickLookPreviewSheet(url: item.url)
                     .ignoresSafeArea()
@@ -5157,7 +5936,94 @@ struct AIStudioTab: View {
         }
     }
 
-    // MARK: - Attachment Launchers (hạ bàn phím → đợi ~100ms → mở picker, tránh xung đột animation gây đơ nút Open)
+    private var emptyStateView: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                Spacer(minLength: 28)
+
+                VStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 40, weight: .semibold))
+                        .foregroundStyle(.tint)
+                        .symbolEffect(.pulse.byLayer)
+
+                    Text("AI Studio v6.5")
+                        .font(.title2.weight(.bold))
+
+                    Text(
+                        workspace.summary == nil
+                        ? "Đính kèm ảnh, PDF, mã nguồn, DOCX, XLSX, PPTX, ZIP hoặc dán trực tiếp từ Clipboard."
+                        : "Đang gắn với \(workspace.summary?.displayName ?? "IPA"). Hỏi kỹ thuật hoặc yêu cầu AI tạo patch sửa IPA 1 chạm."
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                }
+
+                // Gợi ý câu hỏi nhanh
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(quickPrompts) { item in
+                        Button {
+                            Haptics.light()
+                            chat.sendMessage(item.prompt)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: item.icon)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 28)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(item.prompt)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                HStack(spacing: 10) {
+                    Button {
+                        openFilePicker()
+                    } label: {
+                        Label("Đính kèm tệp", systemImage: "paperclip")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+
+                    Button {
+                        Haptics.light()
+                        chat.importFromClipboard()
+                    } label: {
+                        Label("Dán Clipboard", systemImage: "doc.on.clipboard")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                }
+
+                Spacer(minLength: 24)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
     private func openFilePicker() {
         Haptics.light()
         NativeFilePicker.dismissKeyboard()
@@ -5180,7 +6046,65 @@ struct AIStudioTab: View {
     }
 }
 
-// MARK: - Top Header Bar (Tách View con để đổi chế độ/model mượt tức thì)
+// MARK: - Pinned IPA Context Strip (Xem & gỡ nhanh ngữ cảnh đang gửi kèm AI)
+private struct AIPinnedContextBar: View {
+    let workspace: IPAWorkspaceStore
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if workspace.includeEntitlementsInAI {
+                    contextChip(icon: "lock.shield", title: "Entitlements", tint: .orange) {
+                        workspace.includeEntitlementsInAI = false
+                        Haptics.light()
+                    }
+                }
+
+                if workspace.includeBinaryURLsInAI && !workspace.scannedBinaryURLs.isEmpty {
+                    contextChip(icon: "link", title: "\(workspace.scannedBinaryURLs.count) URL Binary", tint: .blue) {
+                        workspace.includeBinaryURLsInAI = false
+                        Haptics.light()
+                    }
+                }
+
+                ForEach(workspace.pinnedFilesForAI, id: \.self) { relPath in
+                    contextChip(
+                        icon: "sparkles",
+                        title: (relPath as NSString).lastPathComponent,
+                        tint: .purple
+                    ) {
+                        workspace.togglePinForAI(relPath)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 3)
+        }
+    }
+
+    private func contextChip(icon: String, title: String, tint: Color, onRemove: @escaping () -> Void) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .padding(2)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .glassEffect(.regular, in: .capsule)
+    }
+}
+
+// MARK: - Top Header Bar
 private struct AIStudioHeaderBar: View {
     let config: APIConfigStore
     let glassNamespace: Namespace.ID
@@ -5260,412 +6184,331 @@ private struct AIStudioHeaderBar: View {
     }
 }
 
-// MARK: - Bottom Composer Bar (Tách state inputText để gõ phím không re-render list tin nhắn)
+// MARK: - FIX TRỌNG TÂM v6.5: Unified Expanding Glass Composer
+/// Toàn bộ tệp đính kèm + thanh tiến trình + ô nhập chữ nằm chung TRONG MỘT KHỐI Liquid Glass duy nhất.
+/// Khi đính kèm tệp, chính ô chat tự giãn nở mượt lên trên để bọc gọn tệp bên trong — không bao giờ văng hay cắt lệch ra ngoài.
 private struct AIStudioComposerBar: View {
-    let chat: AIChatStore
-    let glassNamespace: Namespace.ID
+    @Bindable var chat: AIChatStore
     let onPickFiles: () -> Void
     let onPickPhotos: () -> Void
+    let onPasteClipboard: () -> Void
 
-    @State private var inputText = ""
+    private let composerShape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
-    private var canSend: Bool {
-        !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !chat.pendingAttachments.isEmpty
-    }
-
-    private var isTrayVisible: Bool {
+    private var hasAttachmentsOrProgress: Bool {
         !chat.pendingAttachments.isEmpty || chat.isProcessingAttachments
     }
 
-    var body: some View {
-        VStack(spacing: 8) {
-            if isTrayVisible {
-                AIAttachmentTray(chat: chat)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            GlassEffectContainer(spacing: 8) {
-                HStack(alignment: .bottom, spacing: 8) {
-                    // Menu Liquid Glass: PhotosPicker KHÔNG nằm trong Menu, chỉ bật cờ để View ngoài (AIStudioTab) present
-                    Menu {
-                        Button {
-                            onPickFiles()
-                        } label: {
-                            Label("Chọn nhiều tệp", systemImage: "doc.badge.plus")
-                        }
-
-                        Button {
-                            onPickPhotos()
-                        } label: {
-                            Label("Chọn nhiều ảnh", systemImage: "photo.on.rectangle.angled")
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 24, height: 24)
-                    }
-                    .menuStyle(.button)
-                    .menuIndicator(.hidden)
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .glassEffectID("attachButton", in: glassNamespace)
-                    .accessibilityLabel("Đính kèm tệp hoặc ảnh")
-
-                    TextField("Nhập yêu cầu...", text: $inputText, axis: .vertical)
-                        .lineLimit(1...4)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 10)
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
-                        .glassEffectID("composerField", in: glassNamespace)
-
-                    if chat.isAIThinking {
-                        Button {
-                            withAnimation(.snappy) {
-                                chat.stopAI()
-                            }
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.circle)
-                        .tint(.red)
-                        .glassEffectID("composerAction", in: glassNamespace)
-                        .accessibilityLabel("Dừng phản hồi AI")
-                    } else {
-                        Button {
-                            let text = inputText
-                            inputText = ""
-                            withAnimation(.snappy) {
-                                chat.sendMessage(text)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.circle)
-                        .disabled(!canSend || chat.isProcessingAttachments)
-                        .glassEffectID("composerAction", in: glassNamespace)
-                        .accessibilityLabel("Gửi yêu cầu")
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-            }
-        }
-        .animation(.snappy, value: isTrayVisible)
-        .animation(.snappy, value: chat.pendingAttachments.count)
+    private var canSend: Bool {
+        !chat.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !chat.pendingAttachments.isEmpty
     }
-}
 
-// MARK: - Attachment Tray (Liquid Glass v6) — khay đính kèm nằm ngay phía trên thanh nhập chữ
-private struct AIAttachmentTray: View {
-    let chat: AIChatStore
+    private var tokenHintText: String {
+        let tok = chat.pendingEstimatedTokens
+        if tok >= 1000 {
+            return String(format: "~%.1fk tok", Double(tok) / 1000.0)
+        }
+        return "~\(tok) tok"
+    }
 
     var body: some View {
-        VStack(spacing: 6) {
-            if chat.isProcessingAttachments {
-                AttachmentProgressCapsule(
-                    progress: chat.attachmentProgress,
-                    status: chat.attachmentStatus
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if chat.pendingAttachments.count >= 2 {
-                HStack(spacing: 8) {
-                    Text("Đã đính kèm \(chat.pendingAttachments.count)/\(AIChatStore.maxPendingAttachments) tệp")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.numericText())
-
-                    Spacer(minLength: 8)
-
-                    Button {
-                        withAnimation(.snappy) {
-                            chat.clearPendingAttachments()
+        VStack(spacing: 0) {
+            // 1. Phần mở rộng phía trên (NẰM GỌN BÊN TRONG KHỐI Ô CHAT)
+            if hasAttachmentsOrProgress {
+                VStack(spacing: 8) {
+                    if chat.isProcessingAttachments {
+                        HStack(spacing: 10) {
+                            ProgressView(value: min(max(chat.attachmentProgress, 0), 1))
+                                .progressViewStyle(.linear)
+                                .frame(width: 78)
+                                .animation(.easeOut(duration: 0.2), value: chat.attachmentProgress)
+                            Text(chat.attachmentStatus)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
                         }
-                    } label: {
-                        Text("Xóa hết")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                        .padding(.bottom, chat.pendingAttachments.isEmpty ? 10 : 0)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Xóa hết tệp đính kèm")
-                }
-                .padding(.horizontal, 20)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
 
-            if !chat.pendingAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 10) {
-                        ForEach(chat.pendingAttachments) { item in
-                            AttachmentCardView(
-                                attachment: item,
-                                isCompact: false,
-                                onTap: {
-                                    Haptics.light()
-                                    chat.openQuickLook(url: item.localURL)
-                                },
-                                onRemove: {
-                                    withAnimation(.snappy) {
-                                        chat.removePendingAttachment(id: item.id)
+                    if !chat.pendingAttachments.isEmpty {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 8) {
+                                Label(
+                                    "\(chat.pendingAttachments.count)/\(AIChatStore.maxPendingAttachments) tệp • \(tokenHintText)",
+                                    systemImage: "paperclip"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
+
+                                Spacer(minLength: 8)
+
+                                Button {
+                                    withAnimation(.snappy(duration: 0.25)) {
+                                        chat.clearPendingAttachments()
+                                    }
+                                } label: {
+                                    Text("Xóa hết")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.red.opacity(0.85))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Xóa hết tệp đính kèm")
+                            }
+                            .padding(.horizontal, 14)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 8) {
+                                    ForEach(chat.pendingAttachments) { item in
+                                        ComposerAttachmentTile(
+                                            attachment: item,
+                                            onTap: {
+                                                Haptics.light()
+                                                chat.openQuickLook(url: item.localURL)
+                                            },
+                                            onRemove: {
+                                                withAnimation(.snappy(duration: 0.24)) {
+                                                    chat.removePendingAttachment(id: item.id)
+                                                }
+                                            }
+                                        )
+                                        .transition(.scale(scale: 0.86).combined(with: .opacity))
                                     }
                                 }
-                            )
-                            .transition(.scale(scale: 0.85).combined(with: .opacity))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 2)
+                            }
                         }
+                        .padding(.top, chat.isProcessingAttachments ? 2 : 10)
+                        .padding(.bottom, 8)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 4)
                 }
-                .scrollClipDisabled()
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.opacity.combined(with: .move(edge: .top)))
+
+                Divider()
+                    .opacity(0.35)
+                    .padding(.horizontal, 12)
             }
+
+            // 2. Hàng nhập chữ + nút Đính kèm + nút Gửi/Dừng
+            HStack(alignment: .bottom, spacing: 8) {
+                Menu {
+                    Button {
+                        onPickFiles()
+                    } label: {
+                        Label("Chọn nhiều tệp", systemImage: "doc.badge.plus")
+                    }
+
+                    Button {
+                        onPickPhotos()
+                    } label: {
+                        Label("Chọn nhiều ảnh", systemImage: "photo.on.rectangle.angled")
+                    }
+
+                    Divider()
+
+                    Button {
+                        onPasteClipboard()
+                    } label: {
+                        Label("Dán ảnh / text từ Clipboard", systemImage: "doc.on.clipboard")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đính kèm tệp, ảnh hoặc dán Clipboard")
+
+                TextField(
+                    chat.pendingAttachments.isEmpty ? "Nhập yêu cầu..." : "Hỏi về \(chat.pendingAttachments.count) tệp đã đính kèm...",
+                    text: $chat.draftText,
+                    axis: .vertical
+                )
+                .font(.subheadline)
+                .lineLimit(1...5)
+                .padding(.vertical, 7)
+                .frame(minHeight: 34, alignment: .center)
+
+                if chat.isAIThinking {
+                    Button {
+                        withAnimation(.snappy) {
+                            chat.stopAI()
+                        }
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.red, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dừng phản hồi AI")
+                } else {
+                    Button {
+                        let text = chat.draftText
+                        chat.draftText = ""
+                        withAnimation(.snappy) {
+                            chat.sendMessage(text)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(
+                                (canSend && !chat.isProcessingAttachments)
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.35),
+                                in: Circle()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend || chat.isProcessingAttachments)
+                    .accessibilityLabel("Gửi yêu cầu")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
-        .animation(.snappy, value: chat.isProcessingAttachments)
-        .animation(.snappy, value: chat.pendingAttachments.map(\.id))
+        .clipShape(composerShape)
+        .glassEffect(.regular.interactive(), in: composerShape)
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .animation(.snappy(duration: 0.28, extraBounce: 0.04), value: hasAttachmentsOrProgress)
+        .animation(.snappy(duration: 0.24), value: chat.pendingAttachments.map(\.id))
     }
 }
 
-// MARK: - Progress Capsule (Liquid Glass) hiển thị tiến trình xử lý tệp
-private struct AttachmentProgressCapsule: View {
-    let progress: Double
-    let status: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ProgressView(value: min(max(progress, 0), 1))
-                .progressViewStyle(.linear)
-                .frame(width: 90)
-                .animation(.easeOut(duration: 0.2), value: progress)
-            Text(status)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .glassEffect(.regular, in: .capsule)
-        .padding(.horizontal, 16)
-    }
-}
-
-// MARK: - Attachment Cards (chạm để mở QuickLook) — dùng chung cho khay đính kèm và bong bóng tin nhắn
-private struct AttachmentCardView: View {
+// MARK: - Thẻ đính kèm bên trong ô chat (Nút × nằm GỌN TRONG BOUNDS, không offset âm, không bao giờ văng ra ngoài)
+private struct ComposerAttachmentTile: View {
     let attachment: ChatAttachment
-    let isCompact: Bool
     let onTap: () -> Void
-    var onRemove: (() -> Void)? = nil
+    let onRemove: () -> Void
+
+    private let tileRadius: CGFloat = 14
 
     var body: some View {
         if attachment.kind == .image {
-            AttachmentImageCard(
-                attachment: attachment,
-                side: isCompact ? 72 : 68,
-                cornerRadius: isCompact ? 14 : 16,
-                onTap: onTap,
-                onRemove: onRemove
-            )
-        } else {
-            AttachmentFileCard(
-                attachment: attachment,
-                isCompact: isCompact,
-                onTap: onTap,
-                onRemove: onRemove
-            )
-        }
-    }
-}
+            ZStack(alignment: .topTrailing) {
+                Button(action: onTap) {
+                    ZStack(alignment: .bottomLeading) {
+                        if let data = attachment.imageThumbnailData, let uiImage = UIImage(data: data) {
+                            Image(uiImage: uiImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 64, height: 64)
+                                .clipped()
+                        } else {
+                            ZStack {
+                                attachment.tintColor.opacity(0.18)
+                                Image(systemName: attachment.systemImage)
+                                    .font(.title3)
+                                    .foregroundStyle(attachment.tintColor)
+                            }
+                            .frame(width: 64, height: 64)
+                        }
 
-private struct AttachmentImageCard: View {
-    let attachment: ChatAttachment
-    let side: CGFloat
-    let cornerRadius: CGFloat
-    let onTap: () -> Void
-    var onRemove: (() -> Void)? = nil
-
-    private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-    }
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onTap) {
-                thumbnail
-                    .frame(width: side, height: side)
-                    .clipShape(shape)
+                        Text(attachment.formattedSize)
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .padding(4)
+                    }
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
                     .overlay {
-                        shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6)
                     }
-                    .overlay(alignment: .bottomLeading) {
-                        sizeBadge
-                    }
-                    .contentShape(shape)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Xem ảnh \(attachment.fileName)")
-
-            if let onRemove {
-                AttachmentRemoveButton(
-                    onDark: true,
-                    accessibilityText: "Gỡ ảnh \(attachment.fileName)",
-                    action: onRemove
-                )
-                .offset(x: 9, y: -9)
-            }
-        }
-        .frame(width: side, height: side)
-    }
-
-    @ViewBuilder
-    private var thumbnail: some View {
-        if let data = attachment.imageThumbnailData, let uiImage = UIImage(data: data) {
-            Image(uiImage: uiImage)
-                .resizable()
-                .scaledToFill()
-        } else {
-            ZStack {
-                attachment.tintColor.opacity(0.16)
-                Image(systemName: attachment.systemImage)
-                    .font(.title3)
-                    .foregroundStyle(attachment.tintColor)
-            }
-        }
-    }
-
-    private var sizeBadge: some View {
-        Text(attachment.formattedSize)
-            .font(.system(size: 9, weight: .semibold, design: .rounded))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.ultraThinMaterial, in: Capsule())
-            .background(Color.black.opacity(0.35), in: Capsule())
-            .environment(\.colorScheme, .dark)
-            .padding(4)
-    }
-}
-
-private struct AttachmentFileCard: View {
-    let attachment: ChatAttachment
-    let isCompact: Bool
-    let onTap: () -> Void
-    var onRemove: (() -> Void)? = nil
-
-    private var cardWidth: CGFloat { isCompact ? 164 : 176 }
-    private var cardHeight: CGFloat { isCompact ? 60 : 68 }
-    private var cardRadius: CGFloat { isCompact ? 14 : 16 }
-    private var tileSize: CGFloat { isCompact ? 38 : 42 }
-    private var tileRadius: CGFloat { isCompact ? 10 : 11 }
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onTap) {
-                HStack(spacing: 10) {
-                    iconTile
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(attachment.fileName)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text("\(attachment.formattedSize) • \(attachment.shortNote)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 12)
-                .frame(width: cardWidth, height: cardHeight, alignment: .leading)
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: cardRadius))
-                .contentShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Xem tệp \(attachment.fileName)")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Xem ảnh \(attachment.fileName)")
 
-            if let onRemove {
-                AttachmentRemoveButton(
-                    onDark: false,
-                    accessibilityText: "Gỡ tệp \(attachment.fileName)",
-                    action: onRemove
-                )
-                .offset(x: 9, y: -9)
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 20, height: 20)
+                        .background(Color.black.opacity(0.62), in: Circle())
+                        .padding(3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Gỡ ảnh \(attachment.fileName)")
             }
-        }
-        .frame(width: cardWidth, height: cardHeight)
-    }
+            .frame(width: 64, height: 64)
+        } else {
+            HStack(spacing: 8) {
+                Button(action: onTap) {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(attachment.tintColor.opacity(0.16))
+                            .frame(width: 36, height: 36)
+                            .overlay {
+                                VStack(spacing: 1) {
+                                    Image(systemName: attachment.systemImage)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(attachment.tintColor)
+                                    Text(attachment.badgeText)
+                                        .font(.system(size: 7.5, weight: .heavy, design: .rounded))
+                                        .foregroundStyle(attachment.tintColor)
+                                        .lineLimit(1)
+                                }
+                            }
 
-    private var iconTile: some View {
-        RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
-            .fill(attachment.tintColor.opacity(0.16))
-            .frame(width: tileSize, height: tileSize)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(attachment.fileName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("\(attachment.formattedSize) • \(attachment.shortNote)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Xem tệp \(attachment.fileName)")
+
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Gỡ tệp \(attachment.fileName)")
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 8)
+            .frame(height: 54)
+            .frame(maxWidth: 210)
+            .background(Color(uiColor: .secondarySystemGroupedBackground).opacity(0.85), in: RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
             .overlay {
-                VStack(spacing: 1) {
-                    Image(systemName: attachment.systemImage)
-                        .font(.system(size: isCompact ? 14 : 16, weight: .semibold))
-                        .foregroundStyle(attachment.tintColor)
-                    Text(attachment.badgeText)
-                        .font(.system(size: 8, weight: .heavy, design: .rounded))
-                        .foregroundStyle(attachment.tintColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
-                .padding(.horizontal, 2)
+                RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6)
             }
-    }
-}
-
-/// Nút × tròn nhỏ (20×20) để gỡ từng tệp; vùng chạm rộng hơn vùng hiển thị cho dễ bấm.
-private struct AttachmentRemoveButton: View {
-    let onDark: Bool
-    let accessibilityText: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            icon
-                .padding(5)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityText)
-    }
-
-    @ViewBuilder
-    private var icon: some View {
-        if onDark {
-            Image(systemName: "xmark")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(Color.black.opacity(0.55), in: Circle())
-                .overlay {
-                    Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.5)
-                }
-        } else {
-            Image(systemName: "xmark")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(.primary)
-                .frame(width: 20, height: 20)
-                .glassEffect(.regular.interactive(), in: .circle)
         }
     }
 }
 
-// MARK: - Attachment Strip trong bong bóng tin nhắn (không có nút ×, bấm để mở QuickLook)
+// MARK: - Attachment Strip trong bong bóng tin nhắn (bấm để mở QuickLook)
 private struct AttachmentBubbleStrip: View {
     let attachments: [ChatAttachment]
     let onPreview: (URL) -> Void
@@ -5673,11 +6516,7 @@ private struct AttachmentBubbleStrip: View {
     private var row: some View {
         HStack(spacing: 8) {
             ForEach(attachments) { att in
-                AttachmentCardView(
-                    attachment: att,
-                    isCompact: true,
-                    onTap: { onPreview(att.localURL) }
-                )
+                BubbleAttachmentCard(attachment: att, onTap: { onPreview(att.localURL) })
             }
         }
     }
@@ -5692,13 +6531,96 @@ private struct AttachmentBubbleStrip: View {
     }
 }
 
-// MARK: - Message Bubble (Chỉ render lại chính bubble đang streaming nhờ @Observable)
+private struct BubbleAttachmentCard: View {
+    let attachment: ChatAttachment
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            if attachment.kind == .image {
+                ZStack(alignment: .bottomLeading) {
+                    if let data = attachment.imageThumbnailData, let uiImage = UIImage(data: data) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 74, height: 74)
+                            .clipped()
+                    } else {
+                        ZStack {
+                            attachment.tintColor.opacity(0.16)
+                            Image(systemName: attachment.systemImage)
+                                .font(.title3)
+                                .foregroundStyle(attachment.tintColor)
+                        }
+                        .frame(width: 74, height: 74)
+                    }
+
+                    Text(attachment.formattedSize)
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                        .padding(4)
+                }
+                .frame(width: 74, height: 74)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(attachment.tintColor.opacity(0.16))
+                        .frame(width: 34, height: 34)
+                        .overlay {
+                            VStack(spacing: 1) {
+                                Image(systemName: attachment.systemImage)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(attachment.tintColor)
+                                Text(attachment.badgeText)
+                                    .font(.system(size: 7.5, weight: .heavy, design: .rounded))
+                                    .foregroundStyle(attachment.tintColor)
+                            }
+                        }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(attachment.fileName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("\(attachment.formattedSize) • \(attachment.shortNote)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 52)
+                .frame(maxWidth: 184, alignment: .leading)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Message Bubble v6.5 (Markdown + Code Block + Regenerate + Edit & Resend)
 struct AIMessageBubble: View {
     let message: AIMessage
     let canApplyPatch: Bool
+    let isAIThinking: Bool
     let onApply: () -> Void
     let onRetry: () -> Void
-    let onCopy: () -> Void
+    let onRegenerate: () -> Void
+    let onEditUser: () -> Void
+    let onCopy: (String) -> Void
     let onPreviewAttachment: (URL) -> Void
 
     private let bubbleShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -5739,9 +6661,11 @@ struct AIMessageBubble: View {
                         }
                     }
                 } else {
-                    Text(message.text)
-                        .font(.subheadline)
-                        .textSelection(.enabled)
+                    RichMessageContentView(
+                        text: message.text,
+                        isUser: message.isUser,
+                        onCopyCode: onCopy
+                    )
                 }
             }
             .padding(.horizontal, 14)
@@ -5754,9 +6678,47 @@ struct AIMessageBubble: View {
             )
             .foregroundStyle(message.isUser ? Color.white : Color.primary)
             .contextMenu {
-                Button(action: onCopy) {
+                Button {
+                    onCopy(message.text)
+                } label: {
                     Label("Sao chép nội dung", systemImage: "doc.on.doc")
                 }
+
+                if message.isUser && !isAIThinking {
+                    Button(action: onEditUser) {
+                        Label("Sửa & gửi lại", systemImage: "pencil")
+                    }
+                }
+
+                if !message.isUser && !message.isStreaming && message.failedPrompt == nil && !isAIThinking {
+                    Button(action: onRegenerate) {
+                        Label("Tạo lại câu trả lời", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+
+            // Hàng thao tác nhanh gọn cho tin nhắn AI đã xong
+            if !message.isUser && !message.isStreaming && message.failedPrompt == nil && !message.text.isEmpty {
+                HStack(spacing: 14) {
+                    Button {
+                        onCopy(message.text)
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if !isAIThinking {
+                        Button(action: onRegenerate) {
+                            Label("Tạo lại", systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 4)
             }
 
             if message.failedPrompt != nil {
@@ -5768,7 +6730,9 @@ struct AIMessageBubble: View {
                     .buttonStyle(.glass)
                     .controlSize(.small)
 
-                    Button(action: onCopy) {
+                    Button {
+                        onCopy(message.text)
+                    } label: {
                         Label("Copy lỗi", systemImage: "doc.on.doc")
                             .font(.caption.weight(.semibold))
                     }
@@ -5819,7 +6783,93 @@ struct AIMessageBubble: View {
     }
 }
 
-// MARK: - Model & API Selector Sheet (Auto-Scan on Key Paste, Keychain & Fast/Deep Roles)
+// MARK: - Multi-Session Chat History Sheet (v6.5)
+struct ChatHistorySheet: View {
+    let chat: AIChatStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if chat.sessionSummaries.isEmpty {
+                    ContentUnavailableView(
+                        "Chưa có lịch sử chat",
+                        systemImage: "bubble.left.and.bubble.right",
+                        description: Text("Các cuộc trò chuyện sẽ tự động được lưu khi bạn gửi tin nhắn.")
+                    )
+                } else {
+                    List {
+                        ForEach(chat.sessionSummaries) { session in
+                            Button {
+                                Task {
+                                    await chat.switchToSession(id: session.id)
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(session.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if session.id == chat.currentSessionID {
+                                                Text("Đang mở")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                                    .foregroundStyle(.tint)
+                                            }
+                                        }
+
+                                        if !session.preview.isEmpty {
+                                            Text(session.preview)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
+
+                                        Text("\(session.messageCount) tin nhắn • \(session.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    chat.deleteSession(id: session.id)
+                                } label: {
+                                    Label("Xóa", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Lịch sử trò chuyện")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        chat.startNewSession()
+                        dismiss()
+                    } label: {
+                        Label("Mới", systemImage: "plus")
+                    }
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Model & API Selector Sheet
 struct AIModelSelectorSheet: View {
     let config: APIConfigStore
     @Environment(\.dismiss) private var dismiss
@@ -5828,13 +6878,8 @@ struct AIModelSelectorSheet: View {
     @State private var customModelInput = ""
     @State private var modelSearchText = ""
 
-    private var activeProvider: AIProvider {
-        config.selectedProvider
-    }
-
-    private var validationState: KeyValidationState {
-        config.validationState(for: activeProvider)
-    }
+    private var activeProvider: AIProvider { config.selectedProvider }
+    private var validationState: KeyValidationState { config.validationState(for: activeProvider) }
 
     private var displayedModels: [String] {
         let all = config.availableModels(for: activeProvider)
@@ -6080,8 +7125,7 @@ struct AIModelSelectorSheet: View {
         }
     }
 }
-
-// MARK: - Tab 1: IPA Overview, Mach-O Inspector & Mod Tools
+// MARK: - Tab 1: IPA Overview, Sideload Readiness, Mach-O Inspector & Mod Tools (v6.5)
 struct IPAOverviewTab: View {
     let store: IPAWorkspaceStore
 
@@ -6176,6 +7220,26 @@ struct IPAOverviewTab: View {
                             .padding(.vertical, 6)
                         }
 
+                        // Kiểm tra nhanh độ sẵn sàng Sideload (v6.5)
+                        Section("Kiểm tra Sideload") {
+                            ForEach(sum.sideloadChecklist) { item in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: item.passed ? "checkmark.circle.fill" : (item.isCritical ? "xmark.octagon.fill" : "exclamationmark.triangle.fill"))
+                                        .foregroundStyle(item.passed ? .green : (item.isCritical ? .red : .orange))
+                                        .font(.body)
+                                        .padding(.top, 1)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.subheadline.weight(.medium))
+                                        Text(item.detail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+
                         if let m = sum.machO {
                             Section("Mach-O & Binary (\(m.executableName))") {
                                 LabeledContent("Dung lượng Binary", value: ByteCountFormatter.string(fromByteCount: m.fileSizeBytes, countStyle: .file))
@@ -6223,6 +7287,21 @@ struct IPAOverviewTab: View {
                                 Text("Lưu Info.plist")
                                     .fontWeight(.semibold)
                                     .frame(maxWidth: .infinity)
+                            }
+
+                            NavigationLink {
+                                FileDetailEditorView(
+                                    node: IPAFileNode(
+                                        url: sum.infoPlistURL,
+                                        name: "Info.plist",
+                                        relativePath: "Info.plist",
+                                        isDirectory: false,
+                                        sizeBytes: Int64((try? FileManager.default.attributesOfItem(atPath: sum.infoPlistURL.path)[.size] as? Int64) ?? 0)
+                                    ),
+                                    store: store
+                                )
+                            } label: {
+                                Label("Mở sửa XML gốc của Info.plist", systemImage: "curlybraces")
                             }
                         }
 
@@ -6293,8 +7372,8 @@ struct IPAOverviewTab: View {
                         }
 
                         if !store.changeLog.isEmpty {
-                            Section("Nhật ký") {
-                                ForEach(store.changeLog.prefix(8), id: \.self) { log in
+                            Section("Nhật ký (\(store.changeLog.count))") {
+                                ForEach(store.changeLog.prefix(10), id: \.self) { log in
                                     Text(log).font(.caption.monospaced())
                                 }
                             }
@@ -6325,9 +7404,9 @@ struct IPAOverviewTab: View {
                     }
                 } else {
                     ContentUnavailableView {
-                        Label("IPA Studio", systemImage: "shippingbox.and.arrow.backward")
+                        Label("IPA Studio v6.5", systemImage: "shippingbox.and.arrow.backward")
                     } description: {
-                        Text("Nhập file .ipa từ app Tệp để bắt đầu.")
+                        Text("Nhập file .ipa từ app Tệp để bắt đầu phân tích, mod và đóng gói.")
                     } actions: {
                         Button {
                             Haptics.light()
@@ -6359,12 +7438,35 @@ struct IPAOverviewTab: View {
 
                 if store.canUndo {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            store.performUndo()
+                        Menu {
+                            Button {
+                                store.performUndo()
+                            } label: {
+                                Label(
+                                    "Hoàn tác: \(store.latestUndoLabel ?? "Bước gần nhất")",
+                                    systemImage: "arrow.uturn.backward"
+                                )
+                            }
+
+                            if store.undoCount > 1 {
+                                Section("Lịch sử hoàn tác (\(store.undoCount) bước)") {
+                                    ForEach(store.undoStack.reversed()) { step in
+                                        Text(step.label)
+                                    }
+                                }
+                            }
                         } label: {
-                            Image(systemName: "arrow.uturn.backward")
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.uturn.backward")
+                                if store.undoCount > 1 {
+                                    Text("\(store.undoCount)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                }
+                            }
+                        } primaryAction: {
+                            store.performUndo()
                         }
-                        .accessibilityLabel("Hoàn tác")
+                        .accessibilityLabel("Hoàn tác (\(store.undoCount) bước)")
                     }
                     ToolbarSpacer(.fixed, placement: .topBarTrailing)
                 }
@@ -6573,7 +7675,7 @@ struct DylibListView: View {
     }
 }
 
-// MARK: - Tab 3: Deep IPA File Explorer (Hoàn toàn bất đồng bộ ngoài Main Thread + QuickLook)
+// MARK: - Tab 3: Deep IPA File Explorer (v6.5: Tạo tệp/thư mục mới, Undo khi xóa & Xuất lẻ tệp)
 struct FileExplorerTab: View {
     let store: IPAWorkspaceStore
 
@@ -6612,6 +7714,9 @@ struct FolderBrowserView: View {
     @State private var isLoading = false
     @State private var refreshTick = 0
     @State private var searchTask: Task<Void, Never>?
+    @State private var showCreateAlert = false
+    @State private var createIsDirectory = false
+    @State private var newItemName = ""
 
     var displayedItems: [IPAFileNode] {
         if !searchText.isEmpty && isRoot {
@@ -6680,12 +7785,18 @@ struct FolderBrowserView: View {
                 }
                 .onDelete { offsets in
                     let targets = offsets.map { displayedItems[$0].url }
+                    let label = targets.count == 1 ? "Xóa \(targets[0].lastPathComponent)" : "Xóa \(targets.count) mục"
+                    let backupDir = store.undoBackupDir
                     Task {
-                        await Task.detached(priority: .userInitiated) {
+                        let step = await Task.detached(priority: .userInitiated) { () -> UndoStep? in
+                            let s = IPAWorkspaceStore.createUndoStep(label: label, for: targets, rootBackupDir: backupDir)
                             for url in targets {
                                 try? FileManager.default.removeItem(at: url)
                             }
+                            return s
                         }.value
+                        store.pushUndoStep(step)
+                        store.changeLog.insert("✓ \(label)", at: 0)
                         refreshTick += 1
                         store.refreshWorkspace()
                         Haptics.light()
@@ -6727,18 +7838,52 @@ struct FolderBrowserView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Haptics.light()
-                    NativeFilePicker.shared.pick(allowsMultiple: true) { urls in
-                        store.injectFiles(urls, into: folderURL) {
-                            refreshTick += 1
+                Menu {
+                    Button {
+                        Haptics.light()
+                        NativeFilePicker.shared.pick(allowsMultiple: true) { urls in
+                            store.injectFiles(urls, into: folderURL) {
+                                refreshTick += 1
+                            }
                         }
+                    } label: {
+                        Label("Chèn tệp từ máy", systemImage: "doc.badge.plus")
+                    }
+
+                    Divider()
+
+                    Button {
+                        createIsDirectory = false
+                        newItemName = ""
+                        showCreateAlert = true
+                    } label: {
+                        Label("Tạo tệp mới...", systemImage: "doc.fill.badge.plus")
+                    }
+
+                    Button {
+                        createIsDirectory = true
+                        newItemName = ""
+                        showCreateAlert = true
+                    } label: {
+                        Label("Tạo thư mục mới...", systemImage: "folder.badge.plus")
                     }
                 } label: {
-                    Image(systemName: "doc.badge.plus")
+                    Image(systemName: "plus")
                 }
-                .accessibilityLabel("Chèn tệp vào thư mục")
+                .accessibilityLabel("Thêm hoặc tạo tệp")
             }
+        }
+        .alert(createIsDirectory ? "Tạo thư mục mới" : "Tạo tệp mới", isPresented: $showCreateAlert) {
+            TextField(createIsDirectory ? "Tên thư mục" : "vd: config.json", text: $newItemName)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Tạo") {
+                let name = newItemName
+                store.createItem(named: name, isDirectory: createIsDirectory, in: folderURL) {
+                    refreshTick += 1
+                }
+            }
+            Button("Hủy", role: .cancel) {}
         }
     }
 }
@@ -6824,28 +7969,39 @@ struct FileDetailEditorView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Haptics.light()
-                    quickLookItem = QuickLookItem(url: node.url)
+                Menu {
+                    Button {
+                        Haptics.light()
+                        quickLookItem = QuickLookItem(url: node.url)
+                    } label: {
+                        Label("Xem nhanh QuickLook", systemImage: "eye")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        NativeShareHelper.share(url: node.url)
+                    } label: {
+                        Label("Chia sẻ / Xuất tệp này", systemImage: "square.and.arrow.up")
+                    }
+
+                    if node.isTextEditable {
+                        Divider()
+                        Button {
+                            store.togglePinForAI(node.relativePath)
+                        } label: {
+                            Label(
+                                isPinned ? "Bỏ ghim khỏi AI" : "Ghim tệp cho AI",
+                                systemImage: isPinned ? "sparkles.rectangle.stack.fill" : "sparkles"
+                            )
+                        }
+                    }
                 } label: {
-                    Image(systemName: "eye")
+                    Image(systemName: "ellipsis.circle")
                 }
-                .accessibilityLabel("Xem nhanh QuickLook")
+                .accessibilityLabel("Tùy chọn tệp")
             }
 
             if node.isTextEditable {
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        store.togglePinForAI(node.relativePath)
-                    } label: {
-                        Image(systemName: isPinned ? "sparkles.rectangle.stack.fill" : "sparkles")
-                            .foregroundStyle(isPinned ? .purple : .primary)
-                    }
-                    .accessibilityLabel("Ghim tệp cho AI")
-                }
-
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
 
                 ToolbarItem(placement: .confirmationAction) {
@@ -6919,16 +8075,20 @@ struct FileDetailEditorView: View {
         let name = node.name
         let content = textContent
         let plistFlag = isPlist
+        let backupDir = store.undoBackupDir
 
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
+                let step = try await Task.detached(priority: .userInitiated) {
+                    let s = IPAWorkspaceStore.createUndoStep(label: "Sửa \(name)", for: [fileURL], rootBackupDir: backupDir)
                     if plistFlag {
                         try PlistHelper.validateAndSaveXMLPlist(content, to: fileURL)
                     } else {
                         try Data(content.utf8).write(to: fileURL, options: .atomic)
                     }
+                    return s
                 }.value
+                store.pushUndoStep(step)
                 store.changeLog.insert("✓ Đã sửa thủ công: \(relPath)", at: 0)
                 store.refreshWorkspace()
                 Haptics.success()
@@ -6941,10 +8101,13 @@ struct FileDetailEditorView: View {
     }
 }
 
-// MARK: - Tab 4: AI API Settings (Keychain + Auto-Scan + Fast/Deep Summary)
+// MARK: - Tab 4: AI API Settings (v6.5: Custom System Instruction, Cache & Chat Storage Manager)
 struct APISettingsTab: View {
     let workspace: IPAWorkspaceStore
     let config: APIConfigStore
+    let chat: AIChatStore
+
+    @State private var cacheSizeText = "0 KB"
 
     var body: some View {
         NavigationStack {
@@ -6987,6 +8150,23 @@ struct APISettingsTab: View {
                             }
                         }
                     }
+                }
+
+                Section {
+                    TextField(
+                        "Ví dụ: Luôn giải thích thật súc tích, ưu tiên code Swift 6...",
+                        text: Binding(
+                            get: { config.customSystemInstruction },
+                            set: { config.setCustomSystemInstruction($0) }
+                        ),
+                        axis: .vertical
+                    )
+                    .font(.subheadline)
+                    .lineLimit(2...5)
+                } header: {
+                    Text("Chỉ dẫn tùy chỉnh cho AI (System Prompt)")
+                } footer: {
+                    Text("Gắn tự động vào mọi cuộc trò chuyện AI để tùy biến phong cách trả lời.")
                 }
 
                 Section {
@@ -7046,7 +8226,7 @@ struct APISettingsTab: View {
                     .autocorrectionDisabled()
                 }
 
-                Section("Đóng gói IPA") {
+                Section("Đóng gói IPA & Bộ nhớ") {
                     Toggle(
                         "Nén ZLIB khi xuất IPA",
                         isOn: Binding(
@@ -7054,12 +8234,37 @@ struct APISettingsTab: View {
                             set: { workspace.setCompressOnExport($0) }
                         )
                     )
-                    Button("Xóa thư mục giải nén tạm", role: .destructive) {
+
+                    LabeledContent("Bộ nhớ đệm tệp đính kèm", value: cacheSizeText)
+
+                    Button("Dọn bộ nhớ đệm tệp đính kèm") {
+                        AttachmentProcessor.clearAllCache()
+                        refreshCacheSize()
+                        Haptics.light()
+                        workspace.showToast("Đã dọn bộ nhớ đệm tệp đính kèm")
+                    }
+
+                    Button("Xóa toàn bộ lịch sử chat (\(chat.sessionSummaries.count) phiên)", role: .destructive) {
+                        chat.deleteAllSavedSessions()
+                    }
+                    .disabled(chat.sessionSummaries.isEmpty && chat.messages.isEmpty)
+
+                    Button("Xóa thư mục giải nén IPA tạm", role: .destructive) {
                         workspace.clearWorkspace()
                     }
                 }
             }
             .navigationTitle("AI API & Cài đặt")
+            .onAppear { refreshCacheSize() }
+        }
+    }
+
+    private func refreshCacheSize() {
+        Task {
+            let bytes = await Task.detached(priority: .utility) {
+                AttachmentProcessor.cacheSizeBytes()
+            }.value
+            cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         }
     }
 
@@ -7086,7 +8291,7 @@ struct APISettingsTab: View {
     }
 }
 
-// MARK: - Root ContentView (v6 — Pure iOS 26+ Liquid Glass TabView & @Observable Stores)
+// MARK: - Root ContentView (v6.5 — Pure iOS 26+ Liquid Glass TabView & @Observable Stores)
 struct ContentView: View {
     @State private var workspaceStore: IPAWorkspaceStore
     @State private var apiConfigStore: APIConfigStore
@@ -7124,7 +8329,8 @@ struct ContentView: View {
                 Tab("AI API", systemImage: "cpu", value: 3) {
                     APISettingsTab(
                         workspace: workspaceStore,
-                        config: apiConfigStore
+                        config: apiConfigStore,
+                        chat: chatStore
                     )
                 }
             }
