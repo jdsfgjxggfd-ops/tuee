@@ -7606,6 +7606,7 @@ private struct AIPinnedContextBar: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 3)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func contextChip(icon: String, title: String, tint: Color, onRemove: @escaping () -> Void) -> some View {
@@ -7735,6 +7736,10 @@ private struct AIStudioComposerBar: View {
         return "~\(tok) tok"
     }
 
+    private var attachmentStripHeight: CGFloat {
+        chat.pendingAttachments.contains(where: { $0.kind == .image }) ? 68 : 58
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if hasAttachmentsOrProgress {
@@ -7784,7 +7789,7 @@ private struct AIStudioComposerBar: View {
                             .padding(.horizontal, 14)
 
                             ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 8) {
+                                HStack(alignment: .center, spacing: 8) {
                                     ForEach(chat.pendingAttachments) { item in
                                         ComposerAttachmentTile(
                                             attachment: item,
@@ -7804,6 +7809,7 @@ private struct AIStudioComposerBar: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 2)
                             }
+                            .frame(height: attachmentStripHeight)
                         }
                         .padding(.top, chat.isProcessingAttachments ? 2 : 10)
                         .padding(.bottom, 8)
@@ -8049,6 +8055,7 @@ private struct AttachmentBubbleStrip: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 row
             }
+            .frame(height: attachments.contains(where: { $0.kind == .image }) ? 76 : 54)
         }
     }
 }
