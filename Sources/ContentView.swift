@@ -1,5 +1,5 @@
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.0 — PHẦN 1/5
+// TUEEHUB IPA STUDIO v7.1 — PHẦN 1/5 (XÓA CODE CŨ, DÁN TỪ ĐÂY)
 // Ghép lần lượt Phần 1 -> 2 -> 3 -> 4 -> 5 vào cùng 1 file ContentView.swift
 // ============================================================================
 
@@ -15,6 +15,7 @@ import CryptoKit
 import Observation
 import CoreTransferable
 import PhotosUI
+import Network
 
 // MARK: - Keychain Secure Storage (API Keys & Certificate Passwords — No Plain-Text)
 enum KeychainStore: Sendable {
@@ -83,7 +84,6 @@ enum KeychainStore: Sendable {
         SecItemDelete(query as CFDictionary)
     }
 
-    /// Tự động di trú key cũ từ UserDefaults sang Keychain rồi xóa bản plain text
     static func migrateLegacyUserDefaultsIfNeeded(providerRawValues: [String]) {
         let legacyKeys = [
             "IPAStudio_v55_APIKeys",
@@ -153,7 +153,359 @@ enum Haptics {
     }
 }
 
-// MARK: - Certificate Vault Models & Real PKCS#12 / MobileProvision Validator (v7.0)
+// MARK: - Direct App Install Engine v7.1 (Cài thẳng về máy qua OTA itms-services / Local Server)
+enum DirectInstallMethod: String, CaseIterable, Identifiable, Codable, Sendable {
+    case directInstall = "Cài thẳng về máy (Tự động)"
+    case otaSigningServer = "Cài thẳng qua Server ký HTTPS"
+    case trollStoreLocal = "Cài thẳng cục bộ (TrollStore)"
+    case shareIPA = "Xuất file .IPA (Chia sẻ)"
+
+    var id: String { rawValue }
+}
+
+final class LocalIPAServer: @unchecked Sendable {
+    static let shared = LocalIPAServer()
+
+    private let queue = DispatchQueue(label: "com.tueehub.localipaserver.v71")
+    private var listener: NWListener?
+    private var servedFileURL: URL?
+    private var servedManifestData: Data = Data()
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.listener?.cancel()
+            self?.listener = nil
+        }
+    }
+
+    func startServing(
+        ipaURL: URL,
+        bundleID: String,
+        version: String,
+        displayName: String
+    ) async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: ZIPArchiveError.ioFailed("Server nội bộ không khả dụng"))
+                    return
+                }
+                self.listener?.cancel()
+                self.servedFileURL = ipaURL
+
+                do {
+                    let params = NWParameters.tcp
+                    let newListener = try NWListener(using: params, on: .any)
+                    var resumed = false
+
+                    newListener.stateUpdateHandler = { [weak self] state in
+                        switch state {
+                        case .ready:
+                            if !resumed, let port = newListener.port?.rawValue {
+                                resumed = true
+                                let ipaLocalURL = "http://127.0.0.1:\(port)/app.ipa"
+                                let plistXML = DirectAppInstaller.buildManifestPlist(
+                                    ipaURLString: ipaLocalURL,
+                                    bundleID: bundleID,
+                                    version: version,
+                                    displayName: displayName
+                                )
+                                self?.servedManifestData = Data(plistXML.utf8)
+                                continuation.resume(returning: port)
+                            }
+                        case .failed(let err):
+                            if !resumed {
+                                resumed = true
+                                continuation.resume(throwing: err)
+                            }
+                        default:
+                            break
+                        }
+                    }
+
+                    newListener.newConnectionHandler = { [weak self] conn in
+                        self?.handleConnection(conn)
+                    }
+
+                    self.listener = newListener
+                    newListener.start(queue: self.queue)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+            guard let self,
+                  let reqData = data,
+                  let reqText = String(data: reqData, encoding: .utf8),
+                  let firstLine = reqText.components(separatedBy: "\r\n").first else {
+                connection.cancel()
+                return
+            }
+
+            let parts = firstLine.split(separator: " ")
+            let method = parts.first.map(String.init) ?? "GET"
+            let path = parts.count > 1 ? String(parts[1]) : "/"
+            let isHead = method == "HEAD"
+
+            if path.contains("manifest.plist") {
+                let body = self.servedManifestData
+                let header = """
+                HTTP/1.1 200 OK\r
+                Content-Type: text/xml; charset=utf-8\r
+                Content-Length: \(body.count)\r
+                Connection: close\r
+                \r\n
+                """
+                var payload = Data(header.utf8)
+                if !isHead { payload.append(body) }
+                connection.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            guard let fileURL = self.servedFileURL else {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(notFound.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
+            let header = """
+            HTTP/1.1 200 OK\r
+            Content-Type: application/octet-stream\r
+            Content-Disposition: attachment; filename="app.ipa"\r
+            Content-Length: \(size)\r
+            Connection: close\r
+            \r\n
+            """
+
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { err in
+                guard err == nil, !isHead, let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                    connection.cancel()
+                    return
+                }
+                self.streamFile(handle: handle, to: connection)
+            })
+        }
+    }
+
+    private func streamFile(handle: FileHandle, to connection: NWConnection) {
+        let chunk = (try? handle.read(upToCount: 262_144)) ?? Data()
+        if chunk.isEmpty {
+            try? handle.close()
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                try? handle.close()
+                connection.cancel()
+                return
+            }
+            self?.streamFile(handle: handle, to: connection)
+        })
+    }
+}
+
+enum DirectAppInstaller {
+    private static let uploadSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 90
+        cfg.timeoutIntervalForResource = 300
+        return URLSession(configuration: cfg)
+    }()
+
+    static func escapeXML(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
+    static func buildManifestPlist(
+        ipaURLString: String,
+        bundleID: String,
+        version: String,
+        displayName: String
+    ) -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>items</key>
+            <array>
+                <dict>
+                    <key>assets</key>
+                    <array>
+                        <dict>
+                            <key>kind</key>
+                            <string>software-package</string>
+                            <key>url</key>
+                            <string>\(escapeXML(ipaURLString))</string>
+                        </dict>
+                    </array>
+                    <key>metadata</key>
+                    <dict>
+                        <key>bundle-identifier</key>
+                        <string>\(escapeXML(bundleID))</string>
+                        <key>bundle-version</key>
+                        <string>\(escapeXML(version))</string>
+                        <key>kind</key>
+                        <string>software</string>
+                        <key>title</key>
+                        <string>\(escapeXML(displayName))</string>
+                    </dict>
+                </dict>
+            </array>
+        </dict>
+        </plist>
+        """
+    }
+
+    static func wrapITMSManifestURL(_ manifestURLString: String) -> URL? {
+        let encoded = manifestURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? manifestURLString
+        return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
+    }
+
+    /// Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS (zsign) và nhận link itms-services://
+    static func signAndGetInstallURL(
+        ipaURL: URL,
+        p12URL: URL,
+        provisionURL: URL,
+        password: String,
+        bundleID: String,
+        displayName: String,
+        serverURLString: String
+    ) async throws -> URL {
+        let cleanEndpoint = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpointURL = URL(string: cleanEndpoint),
+              let scheme = endpointURL.scheme?.lowercased(),
+              scheme == "https" else {
+            throw NSError(
+                domain: "DirectAppInstaller",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "URL Server ký bắt buộc phải dùng chuẩn https://."]
+            )
+        }
+
+        let boundary = "TueeHubBoundary-\(UUID().uuidString)"
+        let tempMultipartURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upload_\(UUID().uuidString).multipart")
+
+        try buildMultipartBodyFile(
+            to: tempMultipartURL,
+            boundary: boundary,
+            fields: [
+                ("password", password),
+                ("p12_password", password),
+                ("bundle_id", bundleID),
+                ("bundle_name", displayName)
+            ],
+            files: [
+                ("ipa", ipaURL.lastPathComponent, "application/octet-stream", ipaURL),
+                ("p12", p12URL.lastPathComponent, "application/x-pkcs12", p12URL),
+                ("mobileprovision", provisionURL.lastPathComponent, "application/octet-stream", provisionURL)
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: tempMultipartURL) }
+
+        var req = URLRequest(url: endpointURL)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        let (data, response) = try await uploadSession.upload(for: req, fromFile: tempMultipartURL)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "DirectAppInstaller",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "Server ký báo lỗi (\(http.statusCode)): \(String(body.prefix(240)))"]
+            )
+        }
+
+        if let itms = extractInstallURL(from: data) {
+            return itms
+        }
+        throw NSError(
+            domain: "DirectAppInstaller",
+            code: 500,
+            userInfo: [NSLocalizedDescriptionKey: "Server ký không trả về đường dẫn itms-services:// hoặc manifest_url (.plist) hợp lệ."]
+        )
+    }
+
+    private static func extractInstallURL(from data: Data) -> URL? {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["install_url", "itms_url", "ota_url", "url"] {
+                if let raw = json[key] as? String {
+                    if raw.hasPrefix("itms-services://"), let u = URL(string: raw) { return u }
+                    if raw.hasPrefix("https://"), raw.lowercased().contains(".plist") {
+                        return wrapITMSManifestURL(raw)
+                    }
+                }
+            }
+            for key in ["manifest_url", "plist_url", "plist"] {
+                if let raw = json[key] as? String, raw.hasPrefix("https://") {
+                    return wrapITMSManifestURL(raw)
+                }
+            }
+        }
+        if let rawText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if rawText.hasPrefix("itms-services://"), let u = URL(string: rawText) { return u }
+            if rawText.hasPrefix("https://"), rawText.lowercased().contains(".plist") {
+                return wrapITMSManifestURL(rawText)
+            }
+        }
+        return nil
+    }
+
+    private static func buildMultipartBodyFile(
+        to destURL: URL,
+        boundary: String,
+        fields: [(name: String, value: String)],
+        files: [(name: String, fileName: String, mime: String, url: URL)]
+    ) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destURL.path) { try? fm.removeItem(at: destURL) }
+        fm.createFile(atPath: destURL.path, contents: nil)
+
+        let out = try FileHandle(forWritingTo: destURL)
+        defer { try? out.close() }
+
+        for field in fields {
+            let block = "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field.name)\"\r\n\r\n\(field.value)\r\n"
+            try out.write(contentsOf: Data(block.utf8))
+        }
+
+        for file in files {
+            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(file.name)\"; filename=\"\(file.fileName)\"\r\nContent-Type: \(file.mime)\r\n\r\n"
+            try out.write(contentsOf: Data(header.utf8))
+            let input = try FileHandle(forReadingFrom: file.url)
+            defer { try? input.close() }
+            while true {
+                let chunk = (try? input.read(upToCount: 1_048_576)) ?? Data()
+                if chunk.isEmpty { break }
+                try out.write(contentsOf: chunk)
+            }
+            try out.write(contentsOf: Data("\r\n".utf8))
+        }
+
+        try out.write(contentsOf: Data("--\(boundary)--\r\n".utf8))
+    }
+}
+
+// MARK: - Certificate Vault Models & Real PKCS#12 / MobileProvision Validator
 enum ProvisionProfileType: String, Codable, Sendable {
     case development = "Development"
     case adHoc = "Ad-Hoc"
@@ -184,7 +536,6 @@ struct ParsedMobileProvision: Codable, Hashable, Sendable {
         return Calendar.current.dateComponents([.day], from: Date(), to: exp).day
     }
 
-    /// Trích Bundle ID cố định từ application-identifier (nếu không phải wildcard `*`)
     var fixedBundleID: String? {
         guard !applicationIdentifier.isEmpty else { return nil }
         let parts = applicationIdentifier.split(separator: ".", maxSplits: 1)
@@ -279,7 +630,6 @@ enum CertificateValidator {
             && fm.fileExists(atPath: storedProvisionURL(for: cert).path)
     }
 
-    /// Xác thực thật tệp .p12 + mật khẩu bằng Apple Security Framework (SecPKCS12Import)
     static func verifyP12(data: Data, password: String) throws -> String {
         let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPwd.isEmpty else { throw CertificateError.emptyPassword }
@@ -314,7 +664,6 @@ enum CertificateValidator {
         throw CertificateError.missingIdentityInP12
     }
 
-    /// Parse toàn bộ thông tin XML bên trong tệp .mobileprovision
     static func parseMobileProvision(data: Data) throws -> ParsedMobileProvision {
         guard let start = data.range(of: Data("<plist".utf8)),
               let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex) else {
@@ -451,7 +800,7 @@ enum CertificateValidator {
     }
 }
 
-// MARK: - Attachment Models (v7.0)
+// MARK: - Attachment Models
 enum AttachmentKind: String, Codable, Sendable {
     case image
     case pdf
@@ -496,12 +845,12 @@ struct ChatAttachment: Identifiable, Hashable, Sendable {
 
     var tintColor: Color {
         switch kind {
-        case .image: return .orange
-        case .pdf: return .red
-        case .text: return .blue
-        case .office: return .green
-        case .archive: return .purple
-        case .unsupported: return .secondary
+        case .image: return Color.orange
+        case .pdf: return Color.red
+        case .text: return Color.blue
+        case .office: return Color.green
+        case .archive: return Color.purple
+        case .unsupported: return Color.secondary
         }
     }
 
@@ -1671,7 +2020,7 @@ enum ZIPArchive {
 }
 // === HẾT PHẦN 1/5 ===
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.0 — PHẦN 2/5
+// TUEEHUB IPA STUDIO v7.1 — PHẦN 2/5
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 1/5 ==="
 // ============================================================================
 
@@ -2430,7 +2779,7 @@ actor StreamChunkCoalescer {
     }
 }
 
-// MARK: - High-Speed Resilient AI Networking Client (v7.0)
+// MARK: - High-Speed Resilient AI Networking Client (v7.1)
 enum AIClient {
     private static let streamSession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -3456,11 +3805,11 @@ enum NativeShareHelper {
 }
 // === HẾT PHẦN 2/5 ===
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.0 — PHẦN 3/5
+// TUEEHUB IPA STUDIO v7.1 — PHẦN 3/5
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 2/5 ==="
 // ============================================================================
 
-// MARK: - Workspace Value Models, Exported IPAs & Multi-Level Undo (v7.0)
+// MARK: - Workspace Value Models, Exported IPAs & Multi-Level Undo (v7.1)
 struct IPAFileNode: Identifiable, Hashable, Sendable {
     var id: String { url.path }
     let url: URL
@@ -3493,12 +3842,12 @@ struct IPAFileNode: Identifiable, Hashable, Sendable {
     }
 
     var iconColor: Color {
-        if isDirectory { return .accentColor }
-        if isImageFile { return .orange }
-        if isTextEditable { return .green }
+        if isDirectory { return Color.accentColor }
+        if isImageFile { return Color.orange }
+        if isTextEditable { return Color.green }
         let ext = url.pathExtension.lowercased()
-        if ext == "dylib" || ext == "framework" { return .purple }
-        return .secondary
+        if ext == "dylib" || ext == "framework" { return Color.purple }
+        return Color.secondary
     }
 }
 
@@ -3827,7 +4176,7 @@ enum KeyValidationState: Equatable, Sendable {
     case invalid(String)
 }
 
-// MARK: - Store 0 (v7.0): Certificate Vault & Download Gate Controller
+// MARK: - Store 0 (v7.1): Certificate Vault & Direct Install Gate Controller
 @Observable
 @MainActor
 final class CertificateStore {
@@ -3835,19 +4184,22 @@ final class CertificateStore {
     var activeCertificateID: UUID?
     var embedProvisionOnExport: Bool = true
     var syncFixedBundleIDOnExport: Bool = false
+    var installMethod: DirectInstallMethod = .directInstall
+    var signingServerURL: String = ""
 
-    // Cổng khóa tải xuống — hiện lên khi bấm nút "Tải xuống IPA" mà chưa có chứng chỉ hợp lệ
     var showCertificateGateSheet: Bool = false
     var gateReasonText: String? = nil
     var isValidatingImport: Bool = false
     var importErrorMessage: String? = nil
 
-    @ObservationIgnored private var pendingDownloadAction: ((CertificateProfile) -> Void)?
+    @ObservationIgnored private var pendingInstallAction: ((CertificateProfile) -> Void)?
     @ObservationIgnored var onNotifyToast: ((String, Bool) -> Void)?
 
     private let activeCertKey = "IPAStudio_v7_ActiveCertID"
     private let embedProvKey = "IPAStudio_v7_EmbedProv"
     private let syncBundleKey = "IPAStudio_v7_SyncBundleID"
+    private let installMethodKey = "IPAStudio_v71_InstallMethod"
+    private let signingServerKey = "IPAStudio_v71_SigningServerURL"
 
     init() {
         let defaults = UserDefaults.standard
@@ -3857,6 +4209,12 @@ final class CertificateStore {
         if defaults.object(forKey: syncBundleKey) != nil {
             syncFixedBundleIDOnExport = defaults.bool(forKey: syncBundleKey)
         }
+        if let rawMethod = defaults.string(forKey: installMethodKey),
+           let parsed = DirectInstallMethod(rawValue: rawMethod) {
+            installMethod = parsed
+        }
+        signingServerURL = defaults.string(forKey: signingServerKey) ?? ""
+
         if let rawID = defaults.string(forKey: activeCertKey), let parsed = UUID(uuidString: rawID) {
             activeCertificateID = parsed
         }
@@ -3877,6 +4235,26 @@ final class CertificateStore {
             && KeychainStore.read(account: cert.keychainPasswordAccount) != nil
     }
 
+    var hasValidSigningServer: Bool {
+        let trimmed = signingServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.scheme?.lowercased() == "https", url.host != nil else {
+            return false
+        }
+        return true
+    }
+
+    var isReadyForDirectInstall: Bool {
+        guard hasUsableCertificate else { return false }
+        if installMethod == .otaSigningServer {
+            return hasValidSigningServer
+        }
+        return true
+    }
+
+    var hasPendingInstallAction: Bool {
+        pendingInstallAction != nil
+    }
+
     func setEmbedProvisionOnExport(_ value: Bool) {
         embedProvisionOnExport = value
         UserDefaults.standard.set(value, forKey: embedProvKey)
@@ -3885,6 +4263,17 @@ final class CertificateStore {
     func setSyncFixedBundleIDOnExport(_ value: Bool) {
         syncFixedBundleIDOnExport = value
         UserDefaults.standard.set(value, forKey: syncBundleKey)
+    }
+
+    func setInstallMethod(_ method: DirectInstallMethod) {
+        installMethod = method
+        UserDefaults.standard.set(method.rawValue, forKey: installMethodKey)
+        Haptics.selection()
+    }
+
+    func setSigningServerURL(_ value: String) {
+        signingServerURL = value
+        UserDefaults.standard.set(value, forKey: signingServerKey)
     }
 
     func reloadCertificates() {
@@ -3918,25 +4307,30 @@ final class CertificateStore {
     }
 
     func openCertificateManager() {
-        pendingDownloadAction = nil
+        pendingInstallAction = nil
         gateReasonText = nil
         importErrorMessage = nil
         showCertificateGateSheet = true
     }
 
-    /// Yêu cầu xác thực chứng chỉ trước khi cho phép Tải xuống IPA
-    /// Nếu đã có chứng chỉ hợp lệ -> chạy ngay. Nếu chưa -> mở bảng bắt buộc nhập .p12 + .mobileprovision + mật khẩu.
+    /// Yêu cầu xác thực chứng chỉ .p12 + .mobileprovision + mật khẩu trước khi cài thẳng ứng dụng về máy
     func requireCertificateAndExecute(
-        reason: String = "Cần nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu hợp lệ để mở khóa tải xuống IPA.",
+        reason: String = "Bắt buộc nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu hợp lệ để cài thẳng ứng dụng về máy.",
         action: @escaping (CertificateProfile) -> Void
     ) {
-        if hasUsableCertificate, let cert = activeCertificate {
+        if isReadyForDirectInstall, let cert = activeCertificate {
             action(cert)
             return
         }
-        pendingDownloadAction = action
-        if let current = activeCertificate, current.isExpired {
-            gateReasonText = "Chứng chỉ \"\(current.displayName)\" đã hết hạn. Vui lòng nhập bộ chứng chỉ .p12 & .mobileprovision mới để tải xuống."
+        pendingInstallAction = action
+        if !hasUsableCertificate {
+            if let current = activeCertificate, current.isExpired {
+                gateReasonText = "Chứng chỉ \"\(current.displayName)\" đã hết hạn. Hãy nhập bộ .p12 & .mobileprovision mới để cài đặt."
+            } else {
+                gateReasonText = reason
+            }
+        } else if installMethod == .otaSigningServer && !hasValidSigningServer {
+            gateReasonText = "Đã có chứng chỉ hợp lệ. Hãy nhập URL Server ký (https://...) hoặc đổi sang chế độ Tự động / TrollStore cục bộ."
         } else {
             gateReasonText = reason
         }
@@ -3945,15 +4339,19 @@ final class CertificateStore {
         showCertificateGateSheet = true
     }
 
-    /// Khi người dùng đã chọn 1 chứng chỉ hợp lệ có sẵn trong sheet cổng khóa và bấm "Tiếp tục tải xuống"
     func confirmExistingCertificateAndProceed() {
         guard hasUsableCertificate, let cert = activeCertificate else {
             importErrorMessage = "Chứng chỉ hiện tại không hợp lệ hoặc đã hết hạn."
             Haptics.error()
             return
         }
-        let action = pendingDownloadAction
-        pendingDownloadAction = nil
+        if installMethod == .otaSigningServer && !hasValidSigningServer {
+            importErrorMessage = "Vui lòng nhập URL Server ký chuẩn https:// hoặc đổi sang Cài thẳng về máy (Tự động)."
+            Haptics.error()
+            return
+        }
+        let action = pendingInstallAction
+        pendingInstallAction = nil
         gateReasonText = nil
         showCertificateGateSheet = false
         Haptics.success()
@@ -3961,14 +4359,10 @@ final class CertificateStore {
     }
 
     func cancelGate() {
-        pendingDownloadAction = nil
+        pendingInstallAction = nil
         gateReasonText = nil
         importErrorMessage = nil
         showCertificateGateSheet = false
-    }
-
-    var hasPendingDownloadAction: Bool {
-        pendingDownloadAction != nil
     }
 
     func importAndVerify(
@@ -4015,17 +4409,20 @@ final class CertificateStore {
                 Haptics.success()
 
                 if profile.isExpired {
-                    importErrorMessage = "Đã lưu chứng chỉ nhưng tệp .mobileprovision này đã hết hạn (\(profile.provision.expirationDate?.formatted(date: .abbreviated, time: .omitted) ?? "N/A")). Vui lòng nhập bộ chứng chỉ còn hạn để tải xuống."
+                    importErrorMessage = "Đã lưu chứng chỉ nhưng tệp .mobileprovision này đã hết hạn. Vui lòng chọn bộ chứng chỉ còn hạn."
                     return
                 }
 
                 onNotifyToast?("Xác thực chứng chỉ thành công: \(profile.displayName)", false)
 
-                if let action = pendingDownloadAction {
-                    pendingDownloadAction = nil
+                if let action = pendingInstallAction {
+                    if installMethod == .otaSigningServer && !hasValidSigningServer {
+                        importErrorMessage = "Đã lưu chứng chỉ! Hãy dán URL Server ký (https://...) ở mục bên trên rồi bấm Cài đặt ngay."
+                        return
+                    }
+                    pendingInstallAction = nil
                     gateReasonText = nil
                     showCertificateGateSheet = false
-                    // Chờ sheet đóng mượt rồi bắt đầu đóng gói & tải xuống
                     try? await Task.sleep(for: .milliseconds(260))
                     action(profile)
                 }
@@ -4316,7 +4713,7 @@ final class APIConfigStore {
     }
 }
 
-// MARK: - Store 2: IPA Workspace, Export Vault & Multi-Level Undo (v7.0)
+// MARK: - Store 2: IPA Workspace, Direct App Installer, Export Vault & Undo (v7.1)
 @Observable
 @MainActor
 final class IPAWorkspaceStore {
@@ -4421,7 +4818,7 @@ final class IPAWorkspaceStore {
         if let analyzed { applySummary(analyzed) }
     }
 
-    // MARK: - Exported IPAs Manager (v7.0)
+    // MARK: - Exported IPAs Manager
     func refreshExportedIPAs() {
         let dir = exportsDir
         Task {
@@ -4723,7 +5120,7 @@ final class IPAWorkspaceStore {
         )
     }
 
-    // MARK: - Mod Tools v7.0
+    // MARK: - Mod Tools v7.1
     func injectDylibIntoBinary(dylibURL: URL, weakLoad: Bool) {
         guard let sum = summary else { return }
         let execURL = sum.appBundleURL.appendingPathComponent(sum.executableName)
@@ -5094,106 +5491,173 @@ final class IPAWorkspaceStore {
         }
     }
 
-    /// Đóng gói & tải xuống IPA (nhúng chứng chỉ .mobileprovision hợp lệ khi có chứng chỉ)
-    func exportEditedIPA(
-        using certificate: CertificateProfile? = nil,
-        embedProvision: Bool = true,
-        syncFixedBundleID: Bool = false
+    /// Đóng gói & Cài đặt thẳng ứng dụng về iPhone (v7.1)
+    func installEditedApp(
+        using certificate: CertificateProfile,
+        embedProvision: Bool,
+        syncFixedBundleID: Bool,
+        installMethod: DirectInstallMethod,
+        signingServerURL: String
     ) {
         guard let sum = summary else { return }
         let safeBase = sum.displayName
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: " ", with: "_")
-        let suffix = certificate != nil ? "_CertReady" : "_Edited"
-        let outURL = exportsDir.appendingPathComponent("\(safeBase)\(suffix).ipa")
+        let outURL = exportsDir.appendingPathComponent("\(safeBase)_Install.ipa")
         let root = sum.workspaceRoot
         let appBundle = sum.appBundleURL
         let infoURL = sum.infoPlistURL
         let compress = compressOnExport
         let backupDir = undoBackupDir
+        let trimmedServer = signingServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
         isBusy = true
-        busyTitle = certificate != nil
-            ? "Đang áp chứng chỉ & đóng gói IPA"
-            : "Đang đóng gói \(safeBase)_Edited.ipa"
-        busyProgress = 0.04
-        busyDetail = certificate != nil
-            ? "Xác thực \(certificate!.displayName)..."
-            : "Chuẩn bị dữ liệu..."
+        busyTitle = installMethod == .shareIPA
+            ? "Đang xuất \(safeBase).ipa"
+            : "Đang chuẩn bị cài \(sum.displayName)"
+        busyProgress = 0.05
+        busyDetail = "Xác thực chứng chỉ \(certificate.displayName)..."
 
         Task {
             do {
-                var certStep: UndoStep?
-                var certNote: String?
+                let (certStep, certNote, activeBundleID) = try await Task.detached(priority: .userInitiated) { () -> (UndoStep?, String, String) in
+                    let fm = FileManager.default
+                    let p12URL = CertificateValidator.storedP12URL(for: certificate)
+                    let provSrcURL = CertificateValidator.storedProvisionURL(for: certificate)
+                    guard let pwd = KeychainStore.read(account: certificate.keychainPasswordAccount),
+                          let p12Data = try? Data(contentsOf: p12URL) else {
+                        throw CertificateError.missingP12
+                    }
+                    _ = try CertificateValidator.verifyP12(data: p12Data, password: pwd)
 
-                if let cert = certificate {
-                    let (step, note) = try await Task.detached(priority: .userInitiated) { () -> (UndoStep?, String) in
-                        let fm = FileManager.default
-                        let p12URL = CertificateValidator.storedP12URL(for: cert)
-                        let provSrcURL = CertificateValidator.storedProvisionURL(for: cert)
-                        guard let pwd = KeychainStore.read(account: cert.keychainPasswordAccount),
-                              let p12Data = try? Data(contentsOf: p12URL) else {
-                            throw CertificateError.missingP12
+                    var targets: [URL] = []
+                    let embeddedProvDest = appBundle.appendingPathComponent("embedded.mobileprovision")
+                    if embedProvision { targets.append(embeddedProvDest) }
+                    if syncFixedBundleID, certificate.provision.fixedBundleID != nil {
+                        targets.append(infoURL)
+                    }
+                    let s = targets.isEmpty ? nil : Self.createUndoStep(
+                        label: "Áp chứng chỉ \(certificate.displayName)",
+                        for: targets,
+                        rootBackupDir: backupDir
+                    )
+
+                    if embedProvision, fm.fileExists(atPath: provSrcURL.path) {
+                        if fm.fileExists(atPath: embeddedProvDest.path) {
+                            try? fm.removeItem(at: embeddedProvDest)
                         }
-                        _ = try CertificateValidator.verifyP12(data: p12Data, password: pwd)
+                        try fm.copyItem(at: provSrcURL, to: embeddedProvDest)
+                    }
 
-                        var targets: [URL] = []
-                        let embeddedProvDest = appBundle.appendingPathComponent("embedded.mobileprovision")
-                        if embedProvision { targets.append(embeddedProvDest) }
-                        if syncFixedBundleID, cert.provision.fixedBundleID != nil {
-                            targets.append(infoURL)
-                        }
-                        let s = targets.isEmpty ? nil : Self.createUndoStep(
-                            label: "Nhúng chứng chỉ \(cert.displayName)",
-                            for: targets,
-                            rootBackupDir: backupDir
-                        )
+                    var finalBID = sum.bundleID
+                    if syncFixedBundleID, let fixedID = certificate.provision.fixedBundleID,
+                       var dict = PlistHelper.readDict(url: infoURL) {
+                        dict["CFBundleIdentifier"] = fixedID
+                        try PlistHelper.writeDict(dict, to: infoURL)
+                        finalBID = fixedID
+                    }
 
-                        if embedProvision, fm.fileExists(atPath: provSrcURL.path) {
-                            if fm.fileExists(atPath: embeddedProvDest.path) {
-                                try? fm.removeItem(at: embeddedProvDest)
-                            }
-                            try fm.copyItem(at: provSrcURL, to: embeddedProvDest)
-                        }
+                    return (s, "Chứng chỉ: \(certificate.displayName) (\(certificate.provision.teamIdentifier))", finalBID)
+                }.value
 
-                        if syncFixedBundleID, let fixedID = cert.provision.fixedBundleID,
-                           var dict = PlistHelper.readDict(url: infoURL) {
-                            dict["CFBundleIdentifier"] = fixedID
-                            try PlistHelper.writeDict(dict, to: infoURL)
-                        }
-
-                        return (s, "Chứng chỉ: \(cert.displayName) (\(cert.provision.teamIdentifier))")
-                    }.value
-
-                    certStep = step
-                    certNote = note
-                }
+                let usesRemoteOTA = (installMethod == .otaSigningServer)
+                    || (installMethod == .directInstall && trimmedServer.lowercased().hasPrefix("https://"))
 
                 try await Task.detached(priority: .userInitiated) {
                     try ZIPArchive.pack(sourceDir: root, to: outURL, compressFiles: compress) { prog, fileName in
                         Task { @MainActor [weak self] in
-                            self?.busyProgress = prog
+                            self?.busyProgress = prog * (usesRemoteOTA ? 0.65 : 0.90)
                             self?.busyDetail = fileName
                         }
                     }
                 }.value
 
                 pushUndoStep(certStep)
-                isBusy = false
-                if let certNote {
-                    changeLog.insert("✓ Đã xuất \(outURL.lastPathComponent) • \(certNote)", at: 0)
-                } else {
-                    changeLog.insert("✓ Đã xuất: \(outURL.lastPathComponent)", at: 0)
-                }
+                changeLog.insert("✓ Chuẩn bị cài \(sum.displayName) • \(certNote)", at: 0)
                 refreshWorkspace()
                 refreshExportedIPAs()
-                Haptics.success()
-                showToast("Sẵn sàng tải xuống \(outURL.lastPathComponent)")
+
+                if installMethod == .shareIPA {
+                    isBusy = false
+                    Haptics.success()
+                    showToast("Đã xuất \(outURL.lastPathComponent)")
+                    NativeShareHelper.share(url: outURL)
+                    return
+                }
+
+                // 1. Nếu có Server ký HTTPS (OTA itms-services chuẩn Apple) -> ký & bật popup cài thẳng ra Màn hình chính
+                if usesRemoteOTA {
+                    guard let pwd = KeychainStore.read(account: certificate.keychainPasswordAccount) else {
+                        throw CertificateError.emptyPassword
+                    }
+                    busyTitle = "Đang ký & cài \(sum.displayName)..."
+                    busyProgress = 0.82
+                    busyDetail = "Đang gửi chứng chỉ ký OTA..."
+
+                    let p12URL = CertificateValidator.storedP12URL(for: certificate)
+                    let provURL = CertificateValidator.storedProvisionURL(for: certificate)
+                    let installURL = try await DirectAppInstaller.signAndGetInstallURL(
+                        ipaURL: outURL,
+                        p12URL: p12URL,
+                        provisionURL: provURL,
+                        password: pwd,
+                        bundleID: activeBundleID,
+                        displayName: sum.displayName,
+                        serverURLString: trimmedServer
+                    )
+
+                    isBusy = false
+                    Haptics.success()
+                    showToast("Đang bật hộp thoại cài đặt app về máy...")
+                    let opened = await UIApplication.shared.open(installURL)
+                    if !opened {
+                        alertMessage = "Không mở được hộp thoại cài đặt iOS (\(installURL.absoluteString))."
+                    }
+                    return
+                }
+
+                // 2. Cài thẳng cục bộ qua Local Server 127.0.0.1 (TrollStore / itms-services local manifest)
+                busyTitle = "Đang bật cài đặt thẳng..."
+                busyProgress = 0.95
+                busyDetail = "Khởi chạy dịch vụ cài đặt cục bộ..."
+
+                let port = try await LocalIPAServer.shared.startServing(
+                    ipaURL: outURL,
+                    bundleID: activeBundleID,
+                    version: sum.version,
+                    displayName: sum.displayName
+                )
+                let ipaLocalURL = "http://127.0.0.1:\(port)/app.ipa"
+                let encodedIPA = ipaLocalURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ipaLocalURL
+                let manifestLocalURL = "http://127.0.0.1:\(port)/manifest.plist"
+
+                isBusy = false
+
+                // Ưu tiên TrollStore nếu máy có cài
+                if let tsURL = URL(string: "apple-magnifier://install?url=\(encodedIPA)"),
+                   UIApplication.shared.canOpenURL(tsURL),
+                   await UIApplication.shared.open(tsURL) {
+                    Haptics.success()
+                    showToast("Đang cài thẳng \(sum.displayName) về máy...")
+                    return
+                }
+
+                // Thử gọi trực tiếp trình cài đặt hệ thống itms-services (chỉ chế độ tự động)
+                if installMethod == .directInstall,
+                   let itmsLocal = DirectAppInstaller.wrapITMSManifestURL(manifestLocalURL),
+                   await UIApplication.shared.open(itmsLocal) {
+                    Haptics.success()
+                    showToast("Đã gửi yêu cầu cài \(sum.displayName) tới iOS")
+                    return
+                }
+
+                Haptics.error()
+                alertMessage = "Không mở được trình cài đặt cục bộ. Để iOS bật popup cài thẳng app ra Màn hình chính trên mọi máy, hãy dán URL Server ký HTTPS trong mục Chứng chỉ, hoặc chọn Mở bằng công cụ ký trên máy."
                 NativeShareHelper.share(url: outURL)
             } catch {
                 isBusy = false
                 Haptics.error()
-                alertMessage = "Lỗi đóng gói IPA: \(error.localizedDescription)"
+                alertMessage = "Lỗi cài đặt: \(error.localizedDescription)"
             }
         }
     }
@@ -5411,7 +5875,7 @@ final class IPAWorkspaceStore {
         showToast("Đã đóng workspace")
     }
 
-    // MARK: - Off-Main-Thread System Context Builder (v7.0)
+    // MARK: - Off-Main-Thread System Context Builder (v7.1)
     nonisolated static func buildSystemPrompt(
         summary: IPAWorkspaceSummary?,
         depth: AIContextDepth,
@@ -5433,7 +5897,7 @@ final class IPAWorkspaceStore {
         let extraBlock = extra.isEmpty ? "" : "\n\nYÊU CẦU TÙY CHỈNH CỦA NGƯỜI DÙNG:\n\(extra)"
 
         return """
-        Bạn là chuyên gia iOS Reverse Engineering, IPA Modding và trợ lý phân tích tài liệu/mã nguồn trong TueeHub IPA Studio v7.0. Trả lời tiếng Việt ngắn gọn, rõ ràng, kỹ thuật chuẩn xác. Khi đưa mã nguồn luôn bọc bằng ```ngôn_ngữ để hiển thị đẹp.\(extraBlock)
+        Bạn là chuyên gia iOS Reverse Engineering, IPA Modding và trợ lý phân tích tài liệu/mã nguồn trong TueeHub IPA Studio v7.1. Trả lời tiếng Việt ngắn gọn, rõ ràng, kỹ thuật chuẩn xác. Khi đưa mã nguồn luôn bọc bằng ```ngôn_ngữ để hiển thị đẹp.\(extraBlock)
 
         Dữ liệu IPA hiện tại:
         \(ipaContext)
@@ -5522,7 +5986,7 @@ final class IPAWorkspaceStore {
     }
 }
 
-// MARK: - Store 3: AI Chat, Multi-Session Persistence & Multi-Format Attachments (v7.0)
+// MARK: - Store 3: AI Chat, Multi-Session Persistence & Multi-Format Attachments (v7.1)
 @Observable
 @MainActor
 final class AIChatStore {
@@ -6302,7 +6766,7 @@ struct DroppedFileTransfer: Transferable, Sendable {
 }
 // === HẾT PHẦN 3/5 ===
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.0 — PHẦN 4/5 (ĐÃ FIX BUILD XCODE 26.6)
+// TUEEHUB IPA STUDIO v7.1 — PHẦN 4/5
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 3/5 ==="
 // ============================================================================
 
@@ -6493,7 +6957,7 @@ private struct QuickPromptItem: Identifiable {
     let prompt: String
 }
 
-// MARK: - Tab 2: AI Studio v7.0 (Mod Presets + Token Stats + Cert-Gated Download)
+// MARK: - Tab 2: AI Studio v7.1 (Mod Presets + Token Stats + Cert-Gated Direct Install)
 struct AIStudioTab: View {
     let workspace: IPAWorkspaceStore
     let config: APIConfigStore
@@ -6547,7 +7011,7 @@ struct AIStudioTab: View {
                 QuickPromptItem(
                     icon: "wrench.and.screwdriver",
                     title: "Hỏi kỹ thuật IPA",
-                    prompt: "Hướng dẫn nhanh cách chuẩn bị file .ipa, chứng chỉ .p12/.mobileprovision và inject .dylib an toàn để sideload không bị crash."
+                    prompt: "Hướng dẫn nhanh cách chuẩn bị file .ipa, chứng chỉ .p12/.mobileprovision và inject .dylib an toàn để cài về máy không bị crash."
                 )
             ]
         }
@@ -6586,14 +7050,16 @@ struct AIStudioTab: View {
                                         activeCertificateName: certs.activeCertificate?.displayName,
                                         isAIThinking: chat.isAIThinking,
                                         onApply: { chat.applyAIPatch(messageID: msg.id) },
-                                        onDownload: {
+                                        onDirectInstall: {
                                             certs.requireCertificateAndExecute(
-                                                reason: "Để tải xuống tệp IPA đã chỉnh sửa, vui lòng nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu xác thực."
+                                                reason: "Nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu để cài thẳng ứng dụng đã chỉnh sửa về máy."
                                             ) { cert in
-                                                workspace.exportEditedIPA(
+                                                workspace.installEditedApp(
                                                     using: cert,
                                                     embedProvision: certs.embedProvisionOnExport,
-                                                    syncFixedBundleID: certs.syncFixedBundleIDOnExport
+                                                    syncFixedBundleID: certs.syncFixedBundleIDOnExport,
+                                                    installMethod: certs.installMethod,
+                                                    signingServerURL: certs.signingServerURL
                                                 )
                                             }
                                         },
@@ -6850,13 +7316,13 @@ struct AIStudioTab: View {
                         .foregroundStyle(.tint)
                         .symbolEffect(.pulse.byLayer)
 
-                    Text("AI Studio v7.0")
+                    Text("AI Studio v7.1")
                         .font(.title2.weight(.bold))
 
                     Text(
                         workspace.summary == nil
                         ? "Đính kèm ảnh, PDF, mã nguồn, DOCX, XLSX, PPTX, ZIP hoặc dán trực tiếp từ Clipboard."
-                        : "Đang gắn với \(workspace.summary?.displayName ?? "IPA"). AI có thể tạo gói patch áp dụng 1 chạm & tải xuống IPA với chứng chỉ .p12."
+                        : "Đang gắn với \(workspace.summary?.displayName ?? "IPA"). AI tạo gói patch áp dụng 1 chạm và cài thẳng ứng dụng về máy với chứng chỉ .p12."
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -6956,14 +7422,14 @@ private struct AIPinnedContextBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 if workspace.includeEntitlementsInAI {
-                    contextChip(icon: "lock.shield", title: "Entitlements", tint: .orange) {
+                    contextChip(icon: "lock.shield", title: "Entitlements", tint: Color.orange) {
                         workspace.includeEntitlementsInAI = false
                         Haptics.light()
                     }
                 }
 
                 if workspace.includeBinaryURLsInAI && !workspace.scannedBinaryURLs.isEmpty {
-                    contextChip(icon: "link", title: "\(workspace.scannedBinaryURLs.count) URL Binary", tint: .blue) {
+                    contextChip(icon: "link", title: "\(workspace.scannedBinaryURLs.count) URL Binary", tint: Color.blue) {
                         workspace.includeBinaryURLsInAI = false
                         Haptics.light()
                     }
@@ -6973,7 +7439,7 @@ private struct AIPinnedContextBar: View {
                     contextChip(
                         icon: "sparkles",
                         title: (relPath as NSString).lastPathComponent,
-                        tint: .purple
+                        tint: Color.purple
                     ) {
                         workspace.togglePinForAI(relPath)
                     }
@@ -7014,10 +7480,10 @@ private struct AIStudioHeaderBar: View {
 
     private var indicatorColor: Color {
         switch config.validationState(for: config.selectedProvider) {
-        case .empty: return .orange
-        case .scanning: return .blue
-        case .valid: return .green
-        case .invalid: return .red
+        case .empty: return Color.orange
+        case .scanning: return Color.blue
+        case .valid: return Color.green
+        case .invalid: return Color.red
         }
     }
 
@@ -7509,7 +7975,7 @@ private struct BubbleAttachmentCard: View {
     }
 }
 
-// MARK: - Message Bubble v7.0 (Thẻ Patch: Nút Áp dụng + Nút Xanh Dương Tải xuống IPA khóa bằng Chứng chỉ)
+// MARK: - Message Bubble v7.1 (Thẻ Patch: Nút Áp dụng + Nút Xanh Dương "Cài đặt thẳng về máy")
 struct AIMessageBubble: View {
     let message: AIMessage
     let canApplyPatch: Bool
@@ -7517,7 +7983,7 @@ struct AIMessageBubble: View {
     let activeCertificateName: String?
     let isAIThinking: Bool
     let onApply: () -> Void
-    let onDownload: () -> Void
+    let onDirectInstall: () -> Void
     let onRetry: () -> Void
     let onRegenerate: () -> Void
     let onEditUser: () -> Void
@@ -7554,7 +8020,7 @@ struct AIMessageBubble: View {
                         if let note = message.statusNote {
                             Text(note)
                                 .font(.subheadline)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Color.orange)
                         } else {
                             Text(message.waitingSeconds > 0 ? "Đang kết nối... (\(message.waitingSeconds)s)" : "Đang kết nối...")
                                 .font(.subheadline)
@@ -7641,12 +8107,12 @@ struct AIMessageBubble: View {
                 }
             }
 
-            // MARK: - Thẻ AI Patch v7.0 (Áp dụng vào IPA + Nút Xanh Dương Tải xuống IPA)
+            // MARK: - Thẻ AI Patch v7.1 (Áp dụng vào IPA + Nút Xanh Dương Cài đặt thẳng về máy)
             if let patch = message.patch {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 6) {
                         Image(systemName: "wand.and.stars")
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Color.green)
                         Text(patch.summary ?? "Gói chỉnh sửa AI (\(patch.actions.count) bước)")
                             .font(.subheadline.weight(.semibold))
                     }
@@ -7679,12 +8145,12 @@ struct AIMessageBubble: View {
                         .tint(message.patchApplied ? Color.green : Color.indigo)
                         .disabled(!canApplyPatch || message.patchApplied)
 
-                        // Nút 2 (v7.0): Nút XANH DƯƠNG "Tải xuống IPA" — yêu cầu chứng chỉ .p12 + .mobileprovision + mật khẩu
-                        Button(action: onDownload) {
+                        // Nút 2 (v7.1): Nút XANH DƯƠNG "Tải xuống & Cài về máy" — bắt nhập .p12 + .mobileprovision + mật khẩu
+                        Button(action: onDirectInstall) {
                             HStack(spacing: 6) {
-                                Image(systemName: hasUsableCertificate ? "arrow.down.circle.fill" : "lock.shield.fill")
+                                Image(systemName: hasUsableCertificate ? "arrow.down.app.fill" : "lock.shield.fill")
                                     .font(.subheadline.weight(.semibold))
-                                Text(hasUsableCertificate ? "Tải xuống IPA" : "Tải xuống IPA (Cần chứng chỉ)")
+                                Text(hasUsableCertificate ? "Tải xuống & Cài về máy" : "Tải xuống & Cài về máy (Cần chứng chỉ)")
                                     .font(.subheadline.weight(.semibold))
                             }
                             .foregroundStyle(.white)
@@ -7712,7 +8178,7 @@ struct AIMessageBubble: View {
                                 Image(systemName: "key.fill")
                                     .font(.caption2)
                                     .foregroundStyle(Color.blue)
-                                Text("Yêu cầu .p12 + .mobileprovision + mật khẩu để tải xuống")
+                                Text("Yêu cầu .p12 + .mobileprovision + mật khẩu để cài về máy")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -7732,7 +8198,7 @@ struct AIMessageBubble: View {
     }
 }
 
-// MARK: - v7.0: Cổng Nhập Chứng chỉ (.p12 + .mobileprovision + Mật khẩu) & Quản lý Kho Chứng chỉ
+// MARK: - v7.1: Cổng Nhập Chứng chỉ (.p12 + .mobileprovision + Mật khẩu) & Cấu hình Cài Thẳng
 struct CertificateGateSheet: View {
     let certs: CertificateStore
     @Environment(\.dismiss) private var dismiss
@@ -7772,8 +8238,50 @@ struct CertificateGateSheet: View {
                     }
                 }
 
-                // Nếu mở từ cổng Tải xuống và đã có sẵn chứng chỉ hợp lệ trong kho -> cho dùng ngay
-                if certs.hasPendingDownloadAction && certs.hasUsableCertificate, let active = certs.activeCertificate {
+                // Phương thức cài đặt thẳng về máy
+                Section {
+                    Picker(
+                        "Cách cài đặt",
+                        selection: Binding(
+                            get: { certs.installMethod },
+                            set: { certs.setInstallMethod($0) }
+                        )
+                    ) {
+                        ForEach(DirectInstallMethod.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+
+                    if certs.installMethod == .otaSigningServer || certs.installMethod == .directInstall {
+                        TextField(
+                            "URL Server ký OTA https://... (tùy chọn với Tự động)",
+                            text: Binding(
+                                get: { certs.signingServerURL },
+                                set: { certs.setSigningServerURL($0) }
+                            )
+                        )
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
+                } header: {
+                    Text("Phương thức cài đặt trực tiếp về máy")
+                } footer: {
+                    switch certs.installMethod {
+                    case .directInstall:
+                        Text("Tự động ưu tiên ký OTA HTTPS nếu có URL server; nếu bỏ trống sẽ phát máy chủ cục bộ 127.0.0.1 để đẩy thẳng cài đặt về máy.")
+                    case .otaSigningServer:
+                        Text("Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS (zsign) của bạn rồi bật hộp thoại iOS cài thẳng app ra Màn hình chính.")
+                    case .trollStoreLocal:
+                        Text("Phát máy chủ cục bộ 127.0.0.1 và mở thẳng sang TrollStore để cài ứng dụng không cần server ngoài.")
+                    case .shareIPA:
+                        Text("Đóng gói file .ipa và mở bảng Chia sẻ sang ESign / Feather / Tệp.")
+                    }
+                }
+
+                // Nếu mở từ cổng cài đặt và đã có sẵn chứng chỉ hợp lệ -> cho dùng ngay
+                if certs.hasPendingInstallAction && certs.hasUsableCertificate, let active = certs.activeCertificate {
                     Section("Chứng chỉ sẵn sàng") {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -7798,7 +8306,7 @@ struct CertificateGateSheet: View {
                             Button {
                                 certs.confirmExistingCertificateAndProceed()
                             } label: {
-                                Label("Dùng chứng chỉ này & Tải xuống IPA", systemImage: "arrow.down.circle.fill")
+                                Label("Dùng chứng chỉ này & Cài về máy ngay", systemImage: "arrow.down.app.fill")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .frame(maxWidth: .infinity)
@@ -7934,12 +8442,12 @@ struct CertificateGateSheet: View {
                                     .tint(.white)
                                     .controlSize(.small)
                             } else {
-                                Image(systemName: certs.hasPendingDownloadAction ? "arrow.down.circle.fill" : "checkmark.shield.fill")
+                                Image(systemName: certs.hasPendingInstallAction ? "arrow.down.app.fill" : "checkmark.shield.fill")
                             }
                             Text(
                                 certs.isValidatingImport
                                     ? "Đang xác thực .p12 & .mobileprovision..."
-                                    : (certs.hasPendingDownloadAction ? "Xác thực & Tải xuống IPA" : "Xác thực & Lưu chứng chỉ")
+                                    : (certs.hasPendingInstallAction ? "Xác thực & Cài về máy" : "Xác thực & Lưu chứng chỉ")
                             )
                             .font(.subheadline.weight(.semibold))
                         }
@@ -7954,7 +8462,7 @@ struct CertificateGateSheet: View {
                 } header: {
                     Text("Nhập bộ chứng chỉ mới (.p12 + .mobileprovision)")
                 } footer: {
-                    Text("Ứng dụng kiểm tra trực tiếp tính hợp lệ của .p12 bằng Apple Security Framework và lưu mật khẩu mã hóa trong iOS Keychain.")
+                    Text("Ứng dụng xác thực thật tệp .p12 bằng Apple Security Framework và lưu mật khẩu mã hóa an toàn trong iOS Keychain.")
                 }
 
                 if !certs.certificates.isEmpty {
@@ -8020,7 +8528,7 @@ struct CertificateGateSheet: View {
                     }
                 }
 
-                Section("Tùy chọn khi xuất IPA với chứng chỉ") {
+                Section("Tùy chọn nhúng chứng chỉ") {
                     Toggle(
                         "Nhúng embedded.mobileprovision vào .app",
                         isOn: Binding(
@@ -8037,11 +8545,11 @@ struct CertificateGateSheet: View {
                     )
                 }
             }
-            .navigationTitle(certs.hasPendingDownloadAction ? "Xác thực Chứng chỉ" : "Kho Chứng chỉ")
+            .navigationTitle(certs.hasPendingInstallAction ? "Xác thực Chứng chỉ" : "Kho Chứng chỉ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(certs.hasPendingDownloadAction ? "Hủy" : "Đóng") {
+                    Button(certs.hasPendingInstallAction ? "Hủy" : "Đóng") {
                         certs.cancelGate()
                         dismiss()
                     }
@@ -8395,11 +8903,11 @@ struct AIModelSelectorSheet: View {
 }
 // === HẾT PHẦN 4/5 ===
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.0 — PHẦN 5/5 (PHẦN CUỐI)
+// TUEEHUB IPA STUDIO v7.1 — PHẦN 5/5 (PHẦN CUỐI — ĐÃ FIX FULL XCODE 26.6)
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 4/5 ==="
 // ============================================================================
 
-// MARK: - Tab 1: IPA Overview, Certificate Gate Download, Mach-O Inspector & Mod Tools (v7.0)
+// MARK: - Tab 1: IPA Overview, Direct App Install Gate, Mach-O Inspector & Mod Tools (v7.1)
 struct IPAOverviewTab: View {
     let store: IPAWorkspaceStore
     let certs: CertificateStore
@@ -8461,7 +8969,7 @@ struct IPAOverviewTab: View {
                                                     .padding(.horizontal, 9)
                                                     .padding(.vertical, 3)
                                                     .background((enc ? Color.red : Color.green).opacity(0.18), in: Capsule())
-                                                    .foregroundStyle(enc ? .red : .green)
+                                                    .foregroundStyle(enc ? Color.red : Color.green)
                                             }
                                         }
                                     }
@@ -8475,23 +8983,25 @@ struct IPAOverviewTab: View {
                                 }
 
                                 VStack(spacing: 8) {
-                                    // Nút xanh dương Tải xuống IPA (khóa bằng chứng chỉ .p12 + .mobileprovision + mật khẩu)
+                                    // Nút xanh dương Tải xuống & Cài thẳng về máy (bắt nhập .p12 + .mobileprovision + mật khẩu)
                                     Button {
                                         Haptics.medium()
                                         certs.requireCertificateAndExecute(
-                                            reason: "Để đóng gói và tải xuống tệp IPA, vui lòng nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu."
+                                            reason: "Nhập chứng chỉ .p12, tệp .mobileprovision và mật khẩu để cài thẳng ứng dụng về máy."
                                         ) { cert in
-                                            store.exportEditedIPA(
+                                            store.installEditedApp(
                                                 using: cert,
                                                 embedProvision: certs.embedProvisionOnExport,
-                                                syncFixedBundleID: certs.syncFixedBundleIDOnExport
+                                                syncFixedBundleID: certs.syncFixedBundleIDOnExport,
+                                                installMethod: certs.installMethod,
+                                                signingServerURL: certs.signingServerURL
                                             )
                                         }
                                     } label: {
                                         HStack(spacing: 8) {
-                                            Image(systemName: certs.hasUsableCertificate ? "arrow.down.circle.fill" : "lock.shield.fill")
+                                            Image(systemName: certs.hasUsableCertificate ? "arrow.down.app.fill" : "lock.shield.fill")
                                                 .font(.body.weight(.semibold))
-                                            Text(certs.hasUsableCertificate ? "Đóng gói & Tải xuống IPA" : "Tải xuống IPA (Nhập chứng chỉ)")
+                                            Text(certs.hasUsableCertificate ? "Tải xuống & Cài về máy" : "Cài về máy (Nhập chứng chỉ)")
                                                 .font(.headline)
                                         }
                                         .foregroundStyle(.white)
@@ -8500,7 +9010,7 @@ struct IPAOverviewTab: View {
                                     }
                                     .buttonStyle(.glassProminent)
                                     .buttonBorderShape(.capsule)
-                                    .tint(.blue)
+                                    .tint(Color.blue)
                                     .controlSize(.large)
 
                                     Button {
@@ -8510,7 +9020,7 @@ struct IPAOverviewTab: View {
                                         HStack(spacing: 6) {
                                             Image(systemName: certs.hasUsableCertificate ? "checkmark.seal.fill" : "signature")
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(certs.hasUsableCertificate ? .green : .blue)
+                                                .foregroundStyle(certs.hasUsableCertificate ? Color.green : Color.blue)
                                             Text(
                                                 certs.hasUsableCertificate
                                                     ? "Chứng chỉ: \(certs.activeCertificate?.displayName ?? "") • \(certs.activeCertificate?.statusLabel ?? "")"
@@ -8533,7 +9043,7 @@ struct IPAOverviewTab: View {
                             ForEach(sum.sideloadChecklist) { item in
                                 HStack(alignment: .top, spacing: 10) {
                                     Image(systemName: item.passed ? "checkmark.circle.fill" : (item.isCritical ? "xmark.octagon.fill" : "exclamationmark.triangle.fill"))
-                                        .foregroundStyle(item.passed ? .green : (item.isCritical ? .red : .orange))
+                                        .foregroundStyle(item.passed ? Color.green : (item.isCritical ? Color.red : Color.orange))
                                         .font(.body)
                                         .padding(.top, 1)
 
@@ -8624,7 +9134,7 @@ struct IPAOverviewTab: View {
                             }
                         }
 
-                        Section("Công cụ Mod v7.0") {
+                        Section("Công cụ Mod v7.1") {
                             Button {
                                 Haptics.light()
                                 showDylibInjectDialog = true
@@ -8690,11 +9200,11 @@ struct IPAOverviewTab: View {
                             }
                         }
 
-                        Section("Kho IPA đã xuất") {
+                        Section("Kho IPA đã đóng gói") {
                             NavigationLink {
                                 ExportedIPAsView(store: store)
                             } label: {
-                                LabeledContent("Các bản IPA đã đóng gói", value: "\(store.exportedIPAs.count) tệp")
+                                LabeledContent("Các bản IPA đã tạo", value: "\(store.exportedIPAs.count) tệp")
                             }
                         }
 
@@ -8740,9 +9250,9 @@ struct IPAOverviewTab: View {
                     }
                 } else {
                     ContentUnavailableView {
-                        Label("IPA Studio v7.0", systemImage: "shippingbox.and.arrow.backward")
+                        Label("IPA Studio v7.1", systemImage: "shippingbox.and.arrow.backward")
                     } description: {
-                        Text("Nhập file .ipa để phân tích, mod bằng AI và tải xuống với chứng chỉ .p12 + .mobileprovision.")
+                        Text("Nhập file .ipa để phân tích, mod bằng AI và cài thẳng ứng dụng về máy với chứng chỉ .p12 + .mobileprovision.")
                     } actions: {
                         VStack(spacing: 10) {
                             Button {
@@ -8795,7 +9305,7 @@ struct IPAOverviewTab: View {
                         certs.openCertificateManager()
                     } label: {
                         Image(systemName: certs.hasUsableCertificate ? "checkmark.seal.fill" : "signature")
-                            .foregroundStyle(certs.hasUsableCertificate ? .green : .blue)
+                            .foregroundStyle(certs.hasUsableCertificate ? Color.green : Color.blue)
                     }
                     .accessibilityLabel("Quản lý chứng chỉ")
                 }
@@ -8863,7 +9373,7 @@ struct IPAOverviewTab: View {
     }
 }
 
-// MARK: - v7.0 Subviews: URL Schemes Editor, Frameworks Manager & Exported IPAs Vault
+// MARK: - v7.1 Subviews: URL Schemes Editor, Frameworks Manager & Exported IPAs Vault
 struct URLSchemesEditorView: View {
     let store: IPAWorkspaceStore
     @State private var schemes: [String] = []
@@ -8941,7 +9451,7 @@ struct FrameworksManagerView: View {
                     ForEach(frameworks, id: \.self) { name in
                         HStack(spacing: 10) {
                             Image(systemName: name.hasSuffix(".dylib") ? "syringe.fill" : "shippingbox.fill")
-                                .foregroundStyle(name.hasSuffix(".dylib") ? .purple : .blue)
+                                .foregroundStyle(name.hasSuffix(".dylib") ? Color.purple : Color.blue)
                             Text(name)
                                 .font(.subheadline.monospaced())
                                 .lineLimit(1)
@@ -8971,14 +9481,14 @@ struct ExportedIPAsView: View {
                 ContentUnavailableView(
                     "Chưa có IPA nào được xuất",
                     systemImage: "tray",
-                    description: Text("Các bản .ipa bạn đóng gói và tải xuống sẽ được lưu lại tại đây để chia sẻ bất cứ lúc nào.")
+                    description: Text("Các bản .ipa bạn đóng gói sẽ được lưu lại tại đây để chia sẻ bất cứ lúc nào.")
                 )
             } else {
                 ForEach(store.exportedIPAs) { item in
                     HStack(spacing: 12) {
                         Image(systemName: "shippingbox.fill")
                             .font(.title3)
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(Color.blue)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.fileName)
                                 .font(.subheadline.weight(.semibold))
@@ -9008,7 +9518,7 @@ struct ExportedIPAsView: View {
                 }
             }
         }
-        .navigationTitle("Kho IPA đã xuất")
+        .navigationTitle("Kho IPA đã đóng gói")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if !store.exportedIPAs.isEmpty {
@@ -9204,7 +9714,7 @@ struct DylibListView: View {
     }
 }
 
-// MARK: - Tab 3: Deep IPA File Explorer (v7.0: Đổi tên, Tìm & Thay thế, Undo & Xuất lẻ)
+// MARK: - Tab 3: Deep IPA File Explorer (v7.1: Đổi tên, Tìm & Thay thế, Undo & Xuất lẻ)
 struct FileExplorerTab: View {
     let store: IPAWorkspaceStore
 
@@ -9309,7 +9819,7 @@ struct FolderBrowserView: View {
                                     if store.pinnedFilesForAI.contains(node.relativePath) {
                                         Image(systemName: "sparkles")
                                             .font(.caption)
-                                            .foregroundStyle(.purple)
+                                            .foregroundStyle(Color.purple)
                                     }
                                 }
                             }
@@ -9506,7 +10016,7 @@ struct FileDetailEditorView: View {
                                 if !findQuery.isEmpty {
                                     Text("\(matchCount) kết quả")
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(matchCount > 0 ? .green : .secondary)
+                                        .foregroundStyle(matchCount > 0 ? Color.green : Color.secondary)
                                 }
                             }
                             HStack(spacing: 8) {
@@ -9735,7 +10245,7 @@ struct FileDetailEditorView: View {
     }
 }
 
-// MARK: - Tab 4: AI API, Chứng chỉ ký iOS & Cài đặt Hệ thống (v7.0)
+// MARK: - Tab 4: AI API, Chứng chỉ ký iOS & Cài đặt Hệ thống (v7.1)
 struct APISettingsTab: View {
     let workspace: IPAWorkspaceStore
     let config: APIConfigStore
@@ -9747,28 +10257,28 @@ struct APISettingsTab: View {
     var body: some View {
         NavigationStack {
             Form {
-                // Phần mới v7.0: Chứng chỉ ký iOS (.p12 + .mobileprovision)
+                // Chứng chỉ ký iOS (.p12 + .mobileprovision) & Phương thức cài thẳng
                 Section {
                     if let active = certs.activeCertificate {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Label(active.displayName, systemImage: active.isExpired ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(active.isExpired ? .red : .green)
+                                    .foregroundStyle(active.isExpired ? Color.red : Color.green)
                                 Spacer()
                                 Text(active.provision.profileType.rawValue)
                                     .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
                                     .background(Color.blue.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(.blue)
+                                    .foregroundStyle(Color.blue)
                             }
                             Text(active.commonName)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                             Text("\(active.provision.teamIdentifier) • \(active.statusLabel)")
                                 .font(.caption2)
-                                .foregroundStyle(active.isExpired ? .red : .secondary)
+                                .foregroundStyle(active.isExpired ? Color.red : Color.secondary)
                         }
                         .padding(.vertical, 2)
                     } else {
@@ -9787,8 +10297,34 @@ struct APISettingsTab: View {
                         )
                     }
 
+                    Picker(
+                        "Cách cài về máy",
+                        selection: Binding(
+                            get: { certs.installMethod },
+                            set: { certs.setInstallMethod($0) }
+                        )
+                    ) {
+                        ForEach(DirectInstallMethod.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+
+                    if certs.installMethod == .otaSigningServer || certs.installMethod == .directInstall {
+                        TextField(
+                            "URL Server ký OTA https://...",
+                            text: Binding(
+                                get: { certs.signingServerURL },
+                                set: { certs.setSigningServerURL($0) }
+                            )
+                        )
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
+
                     Toggle(
-                        "Nhúng .mobileprovision khi tải IPA",
+                        "Nhúng .mobileprovision khi đóng gói",
                         isOn: Binding(
                             get: { certs.embedProvisionOnExport },
                             set: { certs.setEmbedProvisionOnExport($0) }
@@ -9805,7 +10341,7 @@ struct APISettingsTab: View {
                 } header: {
                     Text("Chứng chỉ ký iOS (.p12 & .mobileprovision)")
                 } footer: {
-                    Text("Bắt buộc có bộ chứng chỉ hợp lệ (file .p12, .mobileprovision và mật khẩu đúng) để mở khóa nút Tải xuống IPA.")
+                    Text("Bắt buộc có bộ chứng chỉ hợp lệ (file .p12, .mobileprovision và mật khẩu đúng) để mở khóa nút Tải xuống & Cài về máy.")
                 }
 
                 Section("AI đang hoạt động") {
@@ -9924,7 +10460,7 @@ struct APISettingsTab: View {
 
                 Section("Đóng gói IPA & Bộ nhớ") {
                     Toggle(
-                        "Nén ZLIB khi xuất IPA",
+                        "Nén ZLIB khi đóng gói IPA",
                         isOn: Binding(
                             get: { workspace.compressOnExport },
                             set: { workspace.setCompressOnExport($0) }
@@ -9986,16 +10522,16 @@ struct APISettingsTab: View {
         case .valid(let count, _):
             Text("\(count) model")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.green)
+                .foregroundStyle(Color.green)
         case .invalid:
             Text("Key lỗi")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.red)
+                .foregroundStyle(Color.red)
         }
     }
 }
 
-// MARK: - Root ContentView (v7.0 — Liquid Glass TabView, Global Certificate Gate & @Observable Stores)
+// MARK: - Root ContentView (v7.1 — Liquid Glass TabView, Global Certificate Gate & @Observable Stores)
 struct ContentView: View {
     @State private var workspaceStore: IPAWorkspaceStore
     @State private var apiConfigStore: APIConfigStore
@@ -10081,7 +10617,7 @@ struct ContentView: View {
             if let toast = workspaceStore.toast {
                 HStack(spacing: 8) {
                     Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(toast.isError ? .red : .green)
+                        .foregroundStyle(toast.isError ? Color.red : Color.green)
                     Text(toast.text)
                         .font(.caption.weight(.semibold))
                         .lineLimit(2)
@@ -10119,4 +10655,4 @@ struct ContentView: View {
         }
     }
 }
-// === HẾT PHẦN 5/5 — HOÀN TẤT TUEEHUB IPA STUDIO v7.0 ===
+// === HẾT PHẦN 5/5 — HOÀN TẤT TUEEHUB IPA STUDIO v7.1 ===
