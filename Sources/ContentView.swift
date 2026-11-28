@@ -16,6 +16,9 @@ import Observation
 import CoreTransferable
 import PhotosUI
 import Network
+#if canImport(ZsignSwift)
+import ZsignSwift
+#endif
 
 // MARK: - Keychain Secure Storage (API Keys & Certificate Passwords — No Plain-Text)
 enum KeychainStore: Sendable {
@@ -374,11 +377,66 @@ enum DirectAppInstaller {
         """
     }
 
+    static let manifestWorkerBaseURL = "https://hidden-band-6e0a.tuan20116377.workers.dev"
+
     static func wrapITMSManifestURL(_ manifestURLString: String) -> URL? {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&=+#")
         let encoded = manifestURLString.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURLString
         return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
+    }
+
+    /// Tạo link itms-services:// qua Cloudflare Worker trỏ về LocalIPAServer (127.0.0.1) trên iPhone
+    static func buildSemiLocalITMSURL(
+        localIPAURL: String,
+        bundleID: String,
+        version: String,
+        displayName: String
+    ) -> URL? {
+        guard var comps = URLComponents(string: manifestWorkerBaseURL) else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "ipa", value: localIPAURL),
+            URLQueryItem(name: "bid", value: bundleID),
+            URLQueryItem(name: "ver", value: version),
+            URLQueryItem(name: "name", value: displayName)
+        ]
+        guard let manifestURL = comps.url?.absoluteString else { return nil }
+        return wrapITMSManifestURL(manifestURL)
+    }
+
+    /// Ký trực tiếp thư mục .app ngay trên iPhone bằng ZsignSwift (không gửi .p12 lên server)
+    static func signOnDevice(
+        appBundleURL: URL,
+        p12URL: URL,
+        provisionURL: URL,
+        password: String,
+        embedProvision: Bool
+    ) async throws {
+        #if canImport(ZsignSwift)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let _ = Zsign.sign(
+                appPath: appBundleURL.path,
+                provisionPath: provisionURL.path,
+                p12Path: p12URL.path,
+                p12Password: password,
+                entitlementsPath: "",
+                removeProvision: !embedProvision,
+                completion: { _, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
+                }
+            )
+        }
+        #else
+        throw NSError(
+            domain: "DirectAppInstaller",
+            code: 501,
+            userInfo: [NSLocalizedDescriptionKey: "Bản build này chưa gắn gói ZsignSwift (khcrysalis/Zsign-Package, nhánh package) trong project.yml. Hãy thêm gói vào project.yml rồi build lại."]
+        )
+        #endif
     }
 
     /// Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS (zsign) và nhận link itms-services://
@@ -4192,7 +4250,7 @@ final class CertificateStore {
     // Nếu có server ký cố định, dán sẵn URL vào đây (vd: "https://sign.domaincuaban.com/api/sign")
     static let defaultSigningServerURL = ""
 
-    var installMethod: DirectInstallMethod = .otaSigningServer
+    var installMethod: DirectInstallMethod = .directInstall
     var signingServerURL: String = CertificateStore.defaultSigningServerURL
 
     var showCertificateGateSheet: Bool = false
@@ -4206,7 +4264,7 @@ final class CertificateStore {
     private let activeCertKey = "IPAStudio_v7_ActiveCertID"
     private let embedProvKey = "IPAStudio_v7_EmbedProv"
     private let syncBundleKey = "IPAStudio_v7_SyncBundleID"
-    private let installMethodKey = "IPAStudio_v71_InstallMethod"
+    private let installMethodKey = "IPAStudio_v72_InstallMethod"
     private let signingServerKey = "IPAStudio_v71_SigningServerURL"
 
     init() {
@@ -4253,7 +4311,7 @@ final class CertificateStore {
     }
 
     var requiresSigningServer: Bool {
-        installMethod == .otaSigningServer || installMethod == .directInstall
+        installMethod == .otaSigningServer
     }
 
     var isReadyForDirectInstall: Bool {
@@ -4754,6 +4812,7 @@ final class IPAWorkspaceStore {
     var latestUndoLabel: String? { undoStack.last?.label }
 
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var installBgTaskID: UIBackgroundTaskIdentifier = .invalid
     private let maxUndoSteps = 10
 
     private let compressKey = "IPAStudio_Compress"
@@ -5573,19 +5632,43 @@ final class IPAWorkspaceStore {
                     return (s, "Chứng chỉ: \(certificate.displayName) (\(certificate.provision.teamIdentifier))", finalBID)
                 }.value
 
-                let usesRemoteOTA = (installMethod == .otaSigningServer || installMethod == .directInstall)
+                let usesOnDeviceSign = (installMethod == .directInstall)
+                let usesRemoteOTA = (installMethod == .otaSigningServer)
 
+                // Nếu chọn Cài thẳng về máy (Tự động) -> ký thật ngay trên iPhone bằng ZsignSwift trước khi đóng gói IPA
+                if usesOnDeviceSign {
+                    guard let pwd = KeychainStore.read(account: certificate.keychainPasswordAccount) else {
+                        throw CertificateError.emptyPassword
+                    }
+                    busyTitle = "Đang ký \(sum.displayName) trên máy..."
+                    busyProgress = 0.25
+                    busyDetail = "Đang ký Mach-O & tạo chữ ký số..."
+
+                    let p12URL = CertificateValidator.storedP12URL(for: certificate)
+                    let provURL = CertificateValidator.storedProvisionURL(for: certificate)
+                    try await Task.detached(priority: .userInitiated) {
+                        try await DirectAppInstaller.signOnDevice(
+                            appBundleURL: appBundle,
+                            p12URL: p12URL,
+                            provisionURL: provURL,
+                            password: pwd,
+                            embedProvision: embedProvision
+                        )
+                    }.value
+                }
+
+                busyTitle = "Đang đóng gói \(sum.displayName)..."
                 try await Task.detached(priority: .userInitiated) {
                     try ZIPArchive.pack(sourceDir: root, to: outURL, compressFiles: compress) { prog, fileName in
                         Task { @MainActor [weak self] in
-                            self?.busyProgress = prog * (usesRemoteOTA ? 0.60 : 0.90)
+                            self?.busyProgress = usesOnDeviceSign ? (0.35 + prog * 0.55) : (prog * (usesRemoteOTA ? 0.60 : 0.90))
                             self?.busyDetail = fileName
                         }
                     }
                 }.value
 
                 pushUndoStep(certStep)
-                changeLog.insert("✓ Đóng gói \(sum.displayName) • \(certNote)", at: 0)
+                changeLog.insert("✓ Đã ký & đóng gói \(sum.displayName) • \(certNote)", at: 0)
                 refreshWorkspace()
                 refreshExportedIPAs()
 
@@ -5598,7 +5681,61 @@ final class IPAWorkspaceStore {
                     return
                 }
 
-                // 2. Ký qua Server HTTPS (zsign) -> Mở popup cài thẳng iOS (itms-services://)
+                // 2. Cài thẳng về máy (Mặc định): ký trên máy + phát cục bộ 127.0.0.1 + manifest HTTPS từ Cloudflare Worker
+                if usesOnDeviceSign {
+                    busyTitle = "Đang mở hộp thoại cài đặt..."
+                    busyProgress = 0.95
+                    busyDetail = "Khởi chạy máy chủ nội bộ..."
+
+                    let port = try await LocalIPAServer.shared.startServing(
+                        ipaURL: outURL,
+                        bundleID: activeBundleID,
+                        version: sum.version,
+                        displayName: sum.displayName
+                    )
+                    let ipaLocalURL = "http://127.0.0.1:\(port)/app.ipa"
+
+                    guard let installURL = DirectAppInstaller.buildSemiLocalITMSURL(
+                        localIPAURL: ipaLocalURL,
+                        bundleID: activeBundleID,
+                        version: sum.version,
+                        displayName: sum.displayName
+                    ) else {
+                        throw NSError(
+                            domain: "DirectAppInstaller",
+                            code: 500,
+                            userInfo: [NSLocalizedDescriptionKey: "Không tạo được đường dẫn itms-services:// hợp lệ."]
+                        )
+                    }
+
+                    if self.installBgTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(self.installBgTaskID)
+                        self.installBgTaskID = .invalid
+                    }
+                    self.installBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "LocalIPAInstall") { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.installBgTaskID != .invalid else { return }
+                            UIApplication.shared.endBackgroundTask(self.installBgTaskID)
+                            self.installBgTaskID = .invalid
+                        }
+                    }
+
+                    isBusy = false
+                    Haptics.success()
+                    showToast("Đang bật hộp thoại cài đặt app về máy...")
+
+                    let opened = await UIApplication.shared.open(installURL)
+                    if !opened {
+                        if self.installBgTaskID != .invalid {
+                            UIApplication.shared.endBackgroundTask(self.installBgTaskID)
+                            self.installBgTaskID = .invalid
+                        }
+                        alertMessage = "Không mở được hộp thoại cài đặt iOS (\(installURL.absoluteString))."
+                    }
+                    return
+                }
+
+                // 3. Ký qua Server HTTPS riêng (tùy chọn nâng cao)
                 if usesRemoteOTA {
                     guard trimmedServer.lowercased().hasPrefix("https://") else {
                         throw NSError(
@@ -5639,7 +5776,7 @@ final class IPAWorkspaceStore {
                     return
                 }
 
-                // 3. Chỉ mở TrollStore khi người dùng chủ động chọn đúng chế độ TrollStore
+                // 4. Chỉ mở TrollStore khi người dùng chủ động chọn đúng chế độ TrollStore
                 if installMethod == .trollStoreLocal {
                     busyTitle = "Đang chuyển sang TrollStore..."
                     busyProgress = 0.95
@@ -5666,7 +5803,7 @@ final class IPAWorkspaceStore {
                     }
 
                     Haptics.error()
-                    alertMessage = "Không mở được TrollStore. Nếu máy không có TrollStore, hãy chuyển sang chế độ Ký qua Server HTTPS."
+                    alertMessage = "Không mở được TrollStore. Hãy đổi về chế độ Cài thẳng về máy (Tự động)."
                     return
                 }
             } catch {
@@ -8284,8 +8421,10 @@ struct CertificateGateSheet: View {
                     Text("Phương thức cài đặt trực tiếp về máy")
                 } footer: {
                     switch certs.installMethod {
-                    case .directInstall, .otaSigningServer:
-                        Text("Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS (zsign) rồi bật hộp thoại iOS (itms-services://) cài thẳng app ra Màn hình chính.")
+                    case .directInstall:
+                        Text("Ký trực tiếp ngay trên iPhone (ZsignSwift) rồi tự động bật hộp thoại iOS cài thẳng ra Màn hình chính — không cần server ký ngoài.")
+                    case .otaSigningServer:
+                        Text("Gửi .ipa + .p12 + .mobileprovision + mật khẩu lên Server ký HTTPS riêng của bạn rồi bật hộp thoại cài đặt iOS.")
                     case .trollStoreLocal:
                         Text("Chỉ dành cho máy đã cài TrollStore: phát máy chủ cục bộ 127.0.0.1 và mở thẳng sang TrollStore.")
                     case .shareIPA:
