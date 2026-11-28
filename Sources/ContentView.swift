@@ -6302,7 +6302,7 @@ struct DroppedFileTransfer: Transferable, Sendable {
 }
 // === HẾT PHẦN 3/5 ===
 // ============================================================================
-// TUEEHUB IPA STUDIO v7.0 — PHẦN 4/5
+// TUEEHUB IPA STUDIO v7.0 — PHẦN 4/5 (ĐÃ FIX BUILD XCODE 26.6)
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 3/5 ==="
 // ============================================================================
 
@@ -6455,7 +6455,7 @@ private struct CodeBlockCard: View {
                         Text(copied ? "Đã copy" : "Copy")
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(copied ? .green : .secondary)
+                    .foregroundStyle(copied ? Color.green : Color.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.primary.opacity(0.06), in: Capsule())
@@ -7062,7 +7062,7 @@ private struct AIStudioHeaderBar: View {
                         } label: {
                             Text(depth.rawValue)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(isSelected ? .primary : .secondary)
+                                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background {
@@ -7152,7 +7152,7 @@ private struct AIStudioComposerBar: View {
                                 } label: {
                                     Text("Xóa hết")
                                         .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.red.opacity(0.85))
+                                        .foregroundStyle(Color.red.opacity(0.85))
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Xóa hết tệp đính kèm")
@@ -7676,7 +7676,7 @@ struct AIMessageBubble: View {
                         }
                         .buttonStyle(.glassProminent)
                         .buttonBorderShape(.capsule)
-                        .tint(message.patchApplied ? .green : .indigo)
+                        .tint(message.patchApplied ? Color.green : Color.indigo)
                         .disabled(!canApplyPatch || message.patchApplied)
 
                         // Nút 2 (v7.0): Nút XANH DƯƠNG "Tải xuống IPA" — yêu cầu chứng chỉ .p12 + .mobileprovision + mật khẩu
@@ -7693,14 +7693,14 @@ struct AIMessageBubble: View {
                         }
                         .buttonStyle(.glassProminent)
                         .buttonBorderShape(.capsule)
-                        .tint(.blue)
+                        .tint(Color.blue)
                         .disabled(!canApplyPatch)
 
                         if hasUsableCertificate, let certName = activeCertificateName {
                             HStack(spacing: 4) {
                                 Image(systemName: "checkmark.seal.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Color.green)
                                 Text("Đang dùng chứng chỉ: \(certName)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -7711,7 +7711,7 @@ struct AIMessageBubble: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "key.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(.blue)
+                                    .foregroundStyle(Color.blue)
                                 Text("Yêu cầu .p12 + .mobileprovision + mật khẩu để tải xuống")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -7758,7 +7758,7 @@ struct CertificateGateSheet: View {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "lock.shield.fill")
                                 .font(.title2)
-                                .foregroundStyle(.blue)
+                                .foregroundStyle(Color.blue)
                                 .padding(.top, 2)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Yêu cầu chứng chỉ ký iOS")
@@ -7779,21 +7779,21 @@ struct CertificateGateSheet: View {
                             HStack {
                                 Label(active.displayName, systemImage: "checkmark.seal.fill")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Color.green)
                                 Spacer()
                                 Text(active.provision.profileType.rawValue)
                                     .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
                                     .background(Color.blue.opacity(0.16), in: Capsule())
-                                    .foregroundStyle(.blue)
+                                    .foregroundStyle(Color.blue)
                             }
                             Text(active.commonName)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                             Text(active.statusLabel)
                                 .font(.caption2)
-                                .foregroundStyle(.green)
+                                .foregroundStyle(Color.green)
 
                             Button {
                                 certs.confirmExistingCertificateAndProceed()
@@ -7805,7 +7805,7 @@ struct CertificateGateSheet: View {
                             }
                             .buttonStyle(.glassProminent)
                             .buttonBorderShape(.capsule)
-                            .tint(.blue)
+                            .tint(Color.blue)
                             .padding(.top, 4)
                         }
                         .padding(.vertical, 2)
@@ -7826,7 +7826,7 @@ struct CertificateGateSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: pickedP12URL == nil ? "key.viewfinder" : "checkmark.circle.fill")
-                                .foregroundStyle(pickedP12URL == nil ? .blue : .green)
+                                .foregroundStyle(pickedP12URL == nil ? Color.blue : Color.green)
                                 .font(.title3)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Tệp chứng chỉ (.p12)")
@@ -7834,7 +7834,7 @@ struct CertificateGateSheet: View {
                                     .foregroundStyle(.primary)
                                 Text(pickedP12URL?.lastPathComponent ?? "Bấm để chọn file .p12 từ app Tệp")
                                     .font(.caption.monospaced())
-                                    .foregroundStyle(pickedP12URL == nil ? .secondary : .green)
+                                    .foregroundStyle(pickedP12URL == nil ? Color.secondary : Color.green)
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 0)
@@ -7856,7 +7856,7 @@ struct CertificateGateSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: pickedProvisionURL == nil ? "doc.badge.gearshape" : "checkmark.circle.fill")
-                                .foregroundStyle(pickedProvisionURL == nil ? .blue : .green)
+                                .foregroundStyle(pickedProvisionURL == nil ? Color.blue : Color.green)
                                 .font(.title3)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Tệp hồ sơ (.mobileprovision)")
@@ -7864,7 +7864,7 @@ struct CertificateGateSheet: View {
                                     .foregroundStyle(.primary)
                                 Text(pickedProvisionURL?.lastPathComponent ?? "Bấm để chọn file .mobileprovision")
                                     .font(.caption.monospaced())
-                                    .foregroundStyle(pickedProvisionURL == nil ? .secondary : .green)
+                                    .foregroundStyle(pickedProvisionURL == nil ? Color.secondary : Color.green)
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 0)
@@ -7912,10 +7912,10 @@ struct CertificateGateSheet: View {
                     if let err = certs.importErrorMessage {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color.red)
                             Text(err)
                                 .font(.caption)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color.red)
                         }
                     }
 
@@ -7949,7 +7949,7 @@ struct CertificateGateSheet: View {
                     }
                     .buttonStyle(.glassProminent)
                     .buttonBorderShape(.capsule)
-                    .tint(.blue)
+                    .tint(Color.blue)
                     .disabled(!canSubmitImport)
                 } header: {
                     Text("Nhập bộ chứng chỉ mới (.p12 + .mobileprovision)")
@@ -7966,7 +7966,7 @@ struct CertificateGateSheet: View {
                             } label: {
                                 HStack(alignment: .top, spacing: 10) {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(isSelected ? .blue : .secondary)
+                                        .foregroundStyle(isSelected ? Color.blue : Color.secondary)
                                         .padding(.top, 2)
 
                                     VStack(alignment: .leading, spacing: 4) {
@@ -7980,7 +7980,7 @@ struct CertificateGateSheet: View {
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(Color.blue.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(.blue)
+                                                .foregroundStyle(Color.blue)
                                         }
 
                                         Text(cert.commonName)
@@ -7996,7 +7996,7 @@ struct CertificateGateSheet: View {
                                                 .foregroundStyle(.tertiary)
                                             Text(cert.statusLabel)
                                                 .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(cert.isExpired ? .red : .green)
+                                                .foregroundStyle(cert.isExpired ? Color.red : Color.green)
                                         }
 
                                         if cert.provision.provisionedDeviceCount > 0 {
@@ -8290,7 +8290,7 @@ struct AIModelSelectorSheet: View {
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.blue.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(.blue)
+                                        .foregroundStyle(Color.blue)
                                 }
                                 if config.model(for: activeProvider, depth: .deep) == m {
                                     Text("Sâu")
@@ -8298,7 +8298,7 @@ struct AIModelSelectorSheet: View {
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.purple.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(.purple)
+                                        .foregroundStyle(Color.purple)
                                 }
                                 if selectedModelForEditingDepth == m {
                                     Image(systemName: "checkmark")
@@ -8359,18 +8359,18 @@ struct AIModelSelectorSheet: View {
         case .valid(let count, let note):
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.seal.fill")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.green)
                 Text(note == nil ? "Key hợp lệ • \(count) model khả dụng" : "Key hợp lệ (\(note!)) • \(count) model")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.green)
             }
         case .invalid(let msg):
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color.red)
                 Text(msg)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color.red)
             }
         }
     }
@@ -8385,11 +8385,11 @@ struct AIModelSelectorSheet: View {
         case .valid(let count, _):
             Text("\(count) model")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.green)
+                .foregroundStyle(Color.green)
         case .invalid:
             Text("Lỗi key")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.red)
+                .foregroundStyle(Color.red)
         }
     }
 }
