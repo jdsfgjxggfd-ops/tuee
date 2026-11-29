@@ -1,8 +1,9 @@
 // ============================================================================
-// TUEEHUB IPA STUDIO v8.0 — FULL EDITION (XÓA CODE CŨ, DÁN TOÀN BỘ VÀO ContentView.swift)
+// TUEEHUB IPA STUDIO v8.1 — FULL EDITION + ANTI-404/429 SMART FAILOVER
+// (XÓA CODE CŨ, DÁN TOÀN BỘ VÀO Sources/ContentView.swift)
 // Bao gồm: Repo Hub, Tải Resumable, Giải nén .DEB + Kho Tweak, Soi sâu Mach-O/ObjC/Hex,
 // Kiểm toán Bảo mật, Sửa Cây Plist, Entitlements/X.509, Đa Workspace, PlugIns,
-// Công thức Mod, Diff bản gốc, Grep nội dung, Dịch .strings & AI Studio v8.0
+// Công thức Mod, Diff bản gốc, Grep nội dung, Dịch .strings & AI Failover v8.1
 // ============================================================================
 
 import Foundation
@@ -2732,26 +2733,39 @@ enum AIProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     var presetModels: [String] {
         switch self {
         case .gemini:
-            return ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+            return [
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+                "gemini-2.5-pro",
+                "gemini-2.0-flash-lite"
+            ]
         case .openrouter:
             return [
-                "google/gemma-3-27b-it:free",
-                "deepseek/deepseek-r1-0528:free",
+                "openrouter/free",
                 "meta-llama/llama-3.3-70b-instruct:free",
+                "google/gemma-3-27b-it:free",
+                "mistralai/mistral-small-3.1-24b-instruct:free",
+                "qwen/qwen3-coder:free",
                 "google/gemini-2.5-flash"
             ]
         case .groq:
-            return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"]
+            return [
+                "llama-3.3-70b-versatile",
+                "llama-3.1-8b-instant",
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "qwen/qwen3-32b"
+            ]
         case .openai:
-            return ["gpt-4.1-mini", "gpt-4.1", "gpt-4o", "o4-mini"]
+            return ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o", "o4-mini"]
         case .claude:
-            return ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]
+            return ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest", "claude-3-7-sonnet-latest"]
         case .deepseek:
             return ["deepseek-chat", "deepseek-reasoner"]
         case .grok:
-            return ["grok-3-mini", "grok-3"]
+            return ["grok-3-mini", "grok-3", "grok-3-mini-fast"]
         case .custom:
-            return ["gpt-4o", "claude-sonnet-4", "gemini-2.5-flash"]
+            return ["gpt-4o-mini", "gpt-4o", "gemini-2.5-flash"]
         }
     }
 
@@ -2921,7 +2935,128 @@ actor StreamChunkCoalescer {
     }
 }
 
-// MARK: - High-Speed Resilient AI Networking Client (v7.1)
+// MARK: - Anti-404/429 Smart Model Health Tracker & Failover Models (v8.1)
+struct AIHTTPFailure: Error, LocalizedError, Sendable {
+    let statusCode: Int
+    let provider: AIProvider
+    let model: String
+    let serverMessage: String
+    let retryAfterSeconds: Double?
+    let isZeroQuota: Bool
+    let isContextTooLarge: Bool
+    let isOpenRouterPrivacyBlock: Bool
+
+    var errorDescription: String? {
+        let shortServer = serverMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detailSuffix = shortServer.isEmpty ? "" : "\nChi tiết máy chủ: \(String(shortServer.prefix(240)))"
+
+        switch statusCode {
+        case 401:
+            return "API Key của \(provider.rawValue) không hợp lệ hoặc đã bị thu hồi (401).\(detailSuffix)"
+        case 403:
+            if shortServer.localizedCaseInsensitiveContains("aiplatform.googleapis.com")
+                || shortServer.localizedCaseInsensitiveContains("PERMISSION_DENIED") {
+                return "Dự án Google Cloud chưa bật Vertex AI API (403). Hãy đổi Cổng Gemini sang AI Studio hoặc dùng key từ aistudio.google.com."
+            }
+            return "API Key không có quyền truy cập model \"\(model)\" (403).\(detailSuffix)"
+        case 404:
+            if isOpenRouterPrivacyBlock {
+                return "OpenRouter chặn model miễn phí do cài đặt quyền riêng tư (404). Hãy vào openrouter.ai/settings/privacy và bật mục \"Free model publication\" rồi thử lại."
+            }
+            return "Model \"\(model)\" không tồn tại hoặc đã bị gỡ trên \(provider.rawValue) (404). Hãy bấm \"Tự tìm & Test model chạy được\" trong mục Chọn Model.\(detailSuffix)"
+        case 429:
+            if isZeroQuota {
+                return "Key \(provider.rawValue) hiện có hạn mức = 0 hoặc đã hết lượt miễn phí hôm nay cho \"\(model)\" (429). Hãy đổi sang model khác (vd: flash-lite / openrouter/free) hoặc thêm key Groq/OpenRouter.\(detailSuffix)"
+            }
+            if isContextTooLarge {
+                return "Nội dung gửi vượt giới hạn token/phút (TPM) của \"\(model)\" (429). Hãy chuyển sang chế độ Nhanh hoặc mở phiên chat mới.\(detailSuffix)"
+            }
+            if let wait = retryAfterSeconds, wait > 0 {
+                return "Máy chủ \(provider.rawValue) báo giới hạn tốc độ (429) — cần chờ khoảng \(Int(ceil(wait))) giây hoặc chuyển sang model/nhà cung cấp khác.\(detailSuffix)"
+            }
+            return "Vượt giới hạn tốc độ / hết hạn mức trên \(provider.rawValue) (429). Đã thử chuyển các model dự phòng nhưng tất cả đều đang bận.\(detailSuffix)"
+        case 500...599:
+            return "Máy chủ \(provider.rawValue) đang quá tải (\(statusCode)). Hãy bấm Thử lại sau vài giây.\(detailSuffix)"
+        default:
+            return "Lỗi API \(provider.rawValue) (\(statusCode)):\(detailSuffix.isEmpty ? " Không rõ nguyên nhân." : detailSuffix)"
+        }
+    }
+}
+
+actor ModelHealthTracker {
+    static let shared = ModelHealthTracker()
+
+    private var deadUntil: [String: Date] = [:]
+    private var cooldownUntil: [String: Date] = [:]
+
+    private func key(_ provider: AIProvider, _ model: String) -> String {
+        "\(provider.rawValue)|\(model.lowercased())"
+    }
+
+    func markDead(provider: AIProvider, model: String, durationSeconds: TimeInterval = 1800) {
+        deadUntil[key(provider, model)] = Date().addingTimeInterval(durationSeconds)
+    }
+
+    func markRateLimited(provider: AIProvider, model: String, durationSeconds: TimeInterval = 45) {
+        let clamped = min(max(durationSeconds, 15), 300)
+        cooldownUntil[key(provider, model)] = Date().addingTimeInterval(clamped)
+    }
+
+    func markHealthy(provider: AIProvider, model: String) {
+        let k = key(provider, model)
+        deadUntil.removeValue(forKey: k)
+        cooldownUntil.removeValue(forKey: k)
+    }
+
+    func isAvailable(provider: AIProvider, model: String) -> Bool {
+        let k = key(provider, model)
+        let now = Date()
+        if let dead = deadUntil[k], dead > now { return false }
+        if let cd = cooldownUntil[k], cd > now { return false }
+        return true
+    }
+
+    func isMarkedDead(provider: AIProvider, model: String) -> Bool {
+        let k = key(provider, model)
+        if let dead = deadUntil[k], dead > Date() { return true }
+        return false
+    }
+
+    func reset(provider: AIProvider) {
+        let prefix = "\(provider.rawValue)|"
+        deadUntil = deadUntil.filter { !$0.key.hasPrefix(prefix) }
+        cooldownUntil = cooldownUntil.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    func resetAll() {
+        deadUntil.removeAll()
+        cooldownUntil.removeAll()
+    }
+}
+
+struct AIBackupProviderTarget: Sendable {
+    let provider: AIProvider
+    let apiKey: String
+    let models: [String]
+}
+
+struct AISendResult: Sendable {
+    let text: String
+    let usedProvider: AIProvider
+    let usedModel: String
+    let wasFallback: Bool
+    let primaryWasDead404: Bool
+    let refreshedScan: ModelScanResult?
+}
+
+struct AIProbeResult: Sendable {
+    let fastModel: String
+    let deepModel: String
+    let scannedModels: [String]
+    let endpointNote: String?
+}
+
+// MARK: - High-Speed Resilient AI Networking Client v8.1 (Auto-Failover 404/429 + Context Compaction + Live Probe)
 enum AIClient {
     private static let streamSession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -2934,16 +3069,17 @@ enum AIClient {
 
     private static let scanSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForRequest = 14
         cfg.timeoutIntervalForResource = 25
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg)
     }()
 
-    private static let retryDelaysSeconds: [Double] = [1.0, 2.5]
-
-    private static func isRetryable(_ error: Error) -> Bool {
+    private static func isNetworkRetryable(_ error: Error) -> Bool {
         if error is CancellationError { return false }
+        if let httpErr = error as? AIHTTPFailure {
+            return (500...599).contains(httpErr.statusCode)
+        }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             let retryableURLCodes: Set<Int> = [
@@ -2956,7 +3092,7 @@ enum AIClient {
             ]
             return retryableURLCodes.contains(ns.code)
         }
-        return ns.code == 429 || (500...599).contains(ns.code)
+        return (500...599).contains(ns.code)
     }
 
     private static func sanitizeAlternatingTurns(_ history: [AIChatTurn]) -> [AIChatTurn] {
@@ -2979,19 +3115,94 @@ enum AIClient {
         return cleaned
     }
 
-    static func send(
+    private static func compactContext(systemPrompt: String, history: [AIChatTurn]) -> (String, [AIChatTurn]) {
+        let shortSys = systemPrompt.count > 3200
+            ? String(systemPrompt.prefix(3200)) + "\n[Đã rút gọn ngữ cảnh để tránh vượt giới hạn token/phút]"
+            : systemPrompt
+        let trimmedHistory = Array(history.suffix(4)).map { turn in
+            let shortText = turn.text.count > 6000
+                ? String(turn.text.prefix(6000)) + "\n[...đã rút gọn...]"
+                : turn.text
+            return AIChatTurn(isUser: turn.isUser, text: shortText, images: turn.images)
+        }
+        return (shortSys, trimmedHistory)
+    }
+
+    static func normalizeModelName(_ raw: String, provider: AIProvider) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if provider == .gemini {
+            for prefix in ["publishers/google/models/", "models/"] {
+                if s.hasPrefix(prefix) {
+                    s = String(s.dropFirst(prefix.count))
+                }
+            }
+        }
+        return s
+    }
+
+    private static func buildCandidateQueue(
+        primary: String,
+        pool: [String],
+        provider: AIProvider,
+        autoFallback: Bool
+    ) async -> [String] {
+        let normPrimary = normalizeModelName(primary, provider: provider)
+        var unique: [String] = []
+        func addIfMissing(_ raw: String) {
+            let norm = normalizeModelName(raw, provider: provider)
+            guard !norm.isEmpty, !unique.contains(norm) else { return }
+            unique.append(norm)
+        }
+
+        addIfMissing(normPrimary)
+        if autoFallback {
+            // Đưa các model ổn định & hạn mức cao lên đầu hàng dự phòng
+            if provider == .openrouter {
+                addIfMissing("openrouter/free")
+            }
+            for m in provider.presetModels { addIfMissing(m) }
+            for m in pool { addIfMissing(m) }
+        }
+
+        guard autoFallback, unique.count > 1 else {
+            return Array(unique.prefix(1))
+        }
+
+        // Tách model khỏe mạnh (không đang cooldown/404) lên trước
+        var healthy: [String] = []
+        var cooling: [String] = []
+        for m in unique {
+            if await ModelHealthTracker.shared.isAvailable(provider: provider, model: m) {
+                healthy.append(m)
+            } else if !(await ModelHealthTracker.shared.isMarkedDead(provider: provider, model: m)) {
+                cooling.append(m)
+            }
+        }
+
+        let ordered = healthy + cooling
+        if ordered.isEmpty {
+            return Array(unique.prefix(4))
+        }
+        return Array(ordered.prefix(6))
+    }
+
+    /// Gửi yêu cầu AI thông minh: Tự phát hiện 404 -> đổi model / quét lại live; Tự phát hiện 429 -> chờ Retry-After / nén ngữ cảnh / tự đổi model hoặc nhà cung cấp dự phòng
+    static func sendSmart(
         provider: AIProvider,
         model: String,
         apiKey: String,
+        candidateModels: [String],
+        backupProviders: [AIBackupProviderTarget],
+        autoFallback: Bool,
         geminiMode: GeminiEndpointMode,
         customEndpoint: String,
         depth: AIContextDepth,
         useStreaming: Bool,
         systemPrompt: String,
         history: [AIChatTurn],
-        onRetryStatus: (@Sendable (Int, Int) async -> Void)? = nil,
+        onStatusUpdate: (@Sendable (String) async -> Void)? = nil,
         onBatchChunk: @escaping @Sendable (String) async -> Void
-    ) async throws -> String {
+    ) async throws -> AISendResult {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else {
             throw NSError(
@@ -3001,74 +3212,242 @@ enum AIClient {
             )
         }
 
-        let maxRetries = retryDelaysSeconds.count
+        let normalizedPrimary = normalizeModelName(model, provider: provider)
+        let queue = await buildCandidateQueue(
+            primary: normalizedPrimary,
+            pool: candidateModels,
+            provider: provider,
+            autoFallback: autoFallback
+        )
+
+        var activeSysPrompt = systemPrompt
+        var activeHistory = history
+        var didCompactContext = false
+        var didLiveRescan = false
+        var refreshedScan: ModelScanResult? = nil
+        var primaryWasDead404 = false
+        var triedModels: Set<String> = []
         var lastError: Error?
 
-        for attempt in 0...maxRetries {
-            try Task.checkCancellation()
-            let coalescer = StreamChunkCoalescer(intervalMilliseconds: 55, onBatch: onBatchChunk)
+        func tryCandidateList(
+            targetProvider: AIProvider,
+            targetKey: String,
+            modelsToTry: [String],
+            isBackupProvider: Bool
+        ) async throws -> AISendResult? {
+            for (idx, candidateModel) in modelsToTry.enumerated() {
+                try Task.checkCancellation()
+                let visitKey = "\(targetProvider.rawValue)|\(candidateModel)"
+                if triedModels.contains(visitKey) { continue }
+                triedModels.insert(visitKey)
 
-            do {
-                let rawSend: () async throws -> String = {
-                    switch provider {
-                    case .gemini:
-                        return try await callGemini(
-                            model: model,
-                            apiKey: cleanKey,
-                            mode: geminiMode,
-                            depth: depth,
-                            useStreaming: useStreaming,
-                            systemPrompt: systemPrompt,
-                            history: history
-                        ) { piece in
-                            await coalescer.append(piece)
-                        }
-                    case .claude:
-                        return try await callClaude(
-                            model: model,
-                            apiKey: cleanKey,
-                            depth: depth,
-                            useStreaming: useStreaming,
-                            systemPrompt: systemPrompt,
-                            history: history
-                        ) { piece in
-                            await coalescer.append(piece)
-                        }
-                    case .openrouter, .groq, .openai, .deepseek, .grok, .custom:
-                        let customClean = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let endpoint = (provider == .custom && !customClean.isEmpty) ? customClean : provider.defaultEndpoint
-                        return try await callOpenAI(
-                            endpoint: endpoint,
-                            model: model,
-                            apiKey: cleanKey,
-                            depth: depth,
-                            useStreaming: useStreaming,
-                            systemPrompt: systemPrompt,
-                            history: history
-                        ) { piece in
-                            await coalescer.append(piece)
-                        }
+                let isFallbackAttempt = isBackupProvider || candidateModel != normalizedPrimary
+                if isFallbackAttempt {
+                    if isBackupProvider {
+                        await onStatusUpdate?("Đang chuyển sang dự phòng \(targetProvider.rawValue) (\(candidateModel))...")
+                    } else {
+                        await onStatusUpdate?("Đang tự chuyển sang model dự phòng: \(candidateModel)...")
                     }
                 }
 
-                let fullText = try await rawSend()
-                await coalescer.flushNow()
-                return fullText
-            } catch {
-                await coalescer.clear()
-                lastError = error
-                if Task.isCancelled || error is CancellationError {
-                    throw CancellationError()
+                // Tối đa 2 lần thử lại tại chỗ nếu mạng chập chờn hoặc là model cuối cùng bị 429 có Retry-After ngắn
+                let isLastAvailableInList = (idx == modelsToTry.count - 1)
+                let maxLocalRetries = isLastAvailableInList ? 2 : 1
+
+                for localAttempt in 0...maxLocalRetries {
+                    try Task.checkCancellation()
+                    let coalescer = StreamChunkCoalescer(intervalMilliseconds: 55, onBatch: onBatchChunk)
+
+                    do {
+                        let fullText = try await executeSingleCall(
+                            provider: targetProvider,
+                            model: candidateModel,
+                            apiKey: targetKey,
+                            geminiMode: geminiMode,
+                            customEndpoint: customEndpoint,
+                            depth: depth,
+                            useStreaming: useStreaming,
+                            systemPrompt: activeSysPrompt,
+                            history: activeHistory
+                        ) { piece in
+                            await coalescer.append(piece)
+                        }
+                        await coalescer.flushNow()
+                        await ModelHealthTracker.shared.markHealthy(provider: targetProvider, model: candidateModel)
+                        return AISendResult(
+                            text: fullText,
+                            usedProvider: targetProvider,
+                            usedModel: candidateModel,
+                            wasFallback: isFallbackAttempt,
+                            primaryWasDead404: primaryWasDead404,
+                            refreshedScan: refreshedScan
+                        )
+                    } catch {
+                        await coalescer.clear()
+                        if Task.isCancelled || error is CancellationError {
+                            throw CancellationError()
+                        }
+                        lastError = error
+                        let emitted = await coalescer.hasReceivedAnyChunk
+                        if emitted {
+                            // Đã stream chữ ra màn hình rồi thì không nhảy sang model khác để tránh ghép nửa câu
+                            throw enrichError(error)
+                        }
+
+                        if let httpErr = error as? AIHTTPFailure {
+                            // Lỗi 401/403 (sai key hoặc không có quyền) -> dừng ngay nhà cung cấp này
+                            if httpErr.statusCode == 401 {
+                                throw httpErr
+                            }
+
+                            // Lỗi 404 -> đánh dấu model chết và nhảy sang model tiếp theo ngay lập tức
+                            if httpErr.statusCode == 404 {
+                                if !isBackupProvider && candidateModel == normalizedPrimary {
+                                    primaryWasDead404 = true
+                                }
+                                if httpErr.isOpenRouterPrivacyBlock {
+                                    // Lỗi privacy OpenRouter áp cho mọi :free -> không cần lặp vô ích
+                                    throw httpErr
+                                }
+                                await ModelHealthTracker.shared.markDead(provider: targetProvider, model: candidateModel)
+                                break
+                            }
+
+                            // Lỗi 429 -> phân tích hạn mức / TPM / Retry-After
+                            if httpErr.statusCode == 429 {
+                                if httpErr.isContextTooLarge && !didCompactContext {
+                                    didCompactContext = true
+                                    let compacted = compactContext(systemPrompt: activeSysPrompt, history: activeHistory)
+                                    activeSysPrompt = compacted.0
+                                    activeHistory = compacted.1
+                                    await onStatusUpdate?("Vượt giới hạn token (429) — đang tự rút gọn ngữ cảnh & thử lại...")
+                                    try await Task.sleep(for: .milliseconds(900))
+                                    continue
+                                }
+
+                                let cdSec: TimeInterval = httpErr.isZeroQuota ? 180 : (httpErr.retryAfterSeconds ?? 45)
+                                await ModelHealthTracker.shared.markRateLimited(
+                                    provider: targetProvider,
+                                    model: candidateModel,
+                                    durationSeconds: cdSec
+                                )
+
+                                // Nếu còn model dự phòng khác -> nhảy ngay không bắt người dùng chờ lâu!
+                                if autoFallback && !isLastAvailableInList {
+                                    break
+                                }
+
+                                // Nếu là model cuối cùng và KHÔNG phải limit: 0 -> chờ Retry-After ngắn (2s..8s) rồi thử lại
+                                if !httpErr.isZeroQuota && localAttempt < maxLocalRetries {
+                                    let waitSec = min(max(httpErr.retryAfterSeconds ?? Double(2 + localAttempt * 3), 2.0), 8.0)
+                                    await onStatusUpdate?("Giới hạn tốc độ (429) — tự thử lại sau \(Int(ceil(waitSec)))s...")
+                                    try await Task.sleep(for: .seconds(waitSec))
+                                    continue
+                                }
+                                break
+                            }
+
+                            // Lỗi 400 / 413 do ngữ cảnh quá dài -> rút gọn rồi thử lại
+                            if (httpErr.statusCode == 400 || httpErr.statusCode == 413),
+                               httpErr.isContextTooLarge,
+                               !didCompactContext {
+                                didCompactContext = true
+                                let compacted = compactContext(systemPrompt: activeSysPrompt, history: activeHistory)
+                                activeSysPrompt = compacted.0
+                                activeHistory = compacted.1
+                                await onStatusUpdate?("Ngữ cảnh quá dài — đang rút gọn & gửi lại...")
+                                continue
+                            }
+
+                            // Lỗi 5xx -> retry ngắn rồi chuyển model dự phòng
+                            if (500...599).contains(httpErr.statusCode) {
+                                if localAttempt < maxLocalRetries {
+                                    await onStatusUpdate?("Máy chủ bận (\(httpErr.statusCode)) — đang thử lại...")
+                                    try await Task.sleep(for: .seconds(1.5))
+                                    continue
+                                }
+                                break
+                            }
+
+                            // Các lỗi 403/400 khác: nếu bật autoFallback và còn model khác -> thử tiếp model khác
+                            if autoFallback && !isLastAvailableInList {
+                                break
+                            }
+                            throw httpErr
+                        } else if isNetworkRetryable(error) && localAttempt < maxLocalRetries {
+                            await onStatusUpdate?("Kết nối mạng chập chờn — đang thử lại...")
+                            try await Task.sleep(for: .seconds(1.5))
+                            continue
+                        } else {
+                            throw enrichError(error)
+                        }
+                    }
                 }
-                let emitted = await coalescer.hasReceivedAnyChunk
-                let canRetry = attempt < maxRetries && !emitted && isRetryable(error)
-                if canRetry {
-                    await onRetryStatus?(attempt + 1, maxRetries)
-                    let delay = retryDelaysSeconds[attempt]
-                    try await Task.sleep(for: .seconds(delay))
-                    continue
+            }
+            return nil
+        }
+
+        // Lượt 1: Thử trên nhà cung cấp chính với hàng đợi model thông minh
+        if let firstResult = try await tryCandidateList(
+            targetProvider: provider,
+            targetKey: cleanKey,
+            modelsToTry: queue,
+            isBackupProvider: false
+        ) {
+            return firstResult
+        }
+
+        // Lượt 2: Nếu lỗi 404 (hoặc toàn bộ model cache thất bại) & chưa quét live -> tự quét danh sách model trực tiếp từ API!
+        if autoFallback && !didLiveRescan {
+            let lastCode = (lastError as? AIHTTPFailure)?.statusCode ?? 0
+            if lastCode == 404 || lastCode == 429 || lastCode == 400 {
+                didLiveRescan = true
+                await onStatusUpdate?("Đang tự quét lại danh sách model mới nhất từ \(provider.rawValue)...")
+                if let scanned = try? await scanModels(
+                    provider: provider,
+                    apiKey: cleanKey,
+                    geminiMode: geminiMode,
+                    customEndpoint: customEndpoint
+                ) {
+                    refreshedScan = scanned
+                    var freshCandidates: [String] = [scanned.recommendedFast, scanned.recommendedDeep]
+                    for m in scanned.models.prefix(5) where !freshCandidates.contains(m) {
+                        freshCandidates.append(m)
+                    }
+                    if let rescanResult = try await tryCandidateList(
+                        targetProvider: provider,
+                        targetKey: cleanKey,
+                        modelsToTry: freshCandidates,
+                        isBackupProvider: false
+                    ) {
+                        return rescanResult
+                    }
                 }
-                throw enrichError(error)
+            }
+        }
+
+        // Lượt 3: Nếu nhà cung cấp chính hết sạch hạn mức (429) hoặc không khả dụng (404/5xx), tự nhảy sang nhà cung cấp dự phòng mà người dùng đã gắn API Key
+        if autoFallback && !backupProviders.isEmpty {
+            let lastCode = (lastError as? AIHTTPFailure)?.statusCode ?? 0
+            if lastCode == 429 || lastCode == 404 || (500...599).contains(lastCode) {
+                for backup in backupProviders {
+                    let backupKey = backup.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !backupKey.isEmpty else { continue }
+                    let bQueue = await buildCandidateQueue(
+                        primary: backup.models.first ?? backup.provider.presetModels.first ?? "",
+                        pool: backup.models,
+                        provider: backup.provider,
+                        autoFallback: true
+                    )
+                    if let backupRes = try? await tryCandidateList(
+                        targetProvider: backup.provider,
+                        targetKey: backupKey,
+                        modelsToTry: Array(bQueue.prefix(3)),
+                        isBackupProvider: true
+                    ) {
+                        return backupRes
+                    }
+                }
             }
         }
 
@@ -3079,6 +3458,179 @@ enum AIClient {
         ))
     }
 
+    /// Tự quét + gửi 1 ping siêu nhẹ ("OK") để tìm chính xác model thực sự trả về HTTP 200 OK cho API Key của người dùng
+    static func probeWorkingModels(
+        provider: AIProvider,
+        apiKey: String,
+        geminiMode: GeminiEndpointMode,
+        customEndpoint: String,
+        onProgress: (@Sendable (String) async -> Void)? = nil
+    ) async throws -> AIProbeResult {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            throw NSError(domain: "AIClient", code: 401, userInfo: [NSLocalizedDescriptionKey: "Hãy dán API Key trước khi kiểm tra."])
+        }
+
+        await ModelHealthTracker.shared.reset(provider: provider)
+        await onProgress?("Bước 1/2: Đang lấy danh sách model từ \(provider.rawValue)...")
+
+        var scannedList: [String] = []
+        var endpointNote: String? = nil
+        var recommendedFast = provider.presetModels.first ?? ""
+        var recommendedDeep = provider.presetModels.dropFirst().first ?? recommendedFast
+
+        if let scan = try? await scanModels(
+            provider: provider,
+            apiKey: cleanKey,
+            geminiMode: geminiMode,
+            customEndpoint: customEndpoint
+        ) {
+            scannedList = scan.models
+            endpointNote = scan.endpointNote
+            recommendedFast = scan.recommendedFast
+            recommendedDeep = scan.recommendedDeep
+        } else {
+            scannedList = provider.presetModels
+        }
+
+        var probeOrder: [String] = []
+        func push(_ m: String) {
+            let n = normalizeModelName(m, provider: provider)
+            if !n.isEmpty && !probeOrder.contains(n) { probeOrder.append(n) }
+        }
+        if provider == .openrouter { push("openrouter/free") }
+        push(recommendedFast)
+        for p in provider.presetModels { push(p) }
+        push(recommendedDeep)
+        for m in scannedList.prefix(8) { push(m) }
+
+        let pingTurns = [AIChatTurn(isUser: true, text: "Reply OK")]
+        var workingModels: [String] = []
+        var lastErr: Error?
+
+        for (i, candidate) in probeOrder.prefix(6).enumerated() {
+            try Task.checkCancellation()
+            await onProgress?("Bước 2/2: Đang test \(i + 1)/\(min(probeOrder.count, 6)): \(candidate)...")
+            do {
+                let text = try await executeSingleCall(
+                    provider: provider,
+                    model: candidate,
+                    apiKey: cleanKey,
+                    geminiMode: geminiMode,
+                    customEndpoint: customEndpoint,
+                    depth: .fast,
+                    useStreaming: false,
+                    systemPrompt: "Reply with OK only.",
+                    history: pingTurns,
+                    maxOutputTokensOverride: 24,
+                    timeoutOverride: 14
+                ) { _ in }
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await ModelHealthTracker.shared.markHealthy(provider: provider, model: candidate)
+                    workingModels.append(candidate)
+                    // Chỉ cần xác minh được 2 model (hoặc 1 model nếu không phải tìm thêm) là đủ nhanh
+                    if workingModels.count >= 2 { break }
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                lastErr = error
+                if let httpErr = error as? AIHTTPFailure {
+                    if httpErr.statusCode == 401 || httpErr.isOpenRouterPrivacyBlock {
+                        throw httpErr
+                    }
+                    if httpErr.statusCode == 404 {
+                        await ModelHealthTracker.shared.markDead(provider: provider, model: candidate)
+                    } else if httpErr.statusCode == 429 {
+                        await ModelHealthTracker.shared.markRateLimited(
+                            provider: provider,
+                            model: candidate,
+                            durationSeconds: httpErr.isZeroQuota ? 180 : 45
+                        )
+                    }
+                }
+            }
+        }
+
+        guard let bestFast = workingModels.first else {
+            throw enrichError(lastErr ?? NSError(
+                domain: "AIClient",
+                code: 429,
+                userInfo: [NSLocalizedDescriptionKey: "Đã test \(min(probeOrder.count, 6)) model trên \(provider.rawValue) nhưng không model nào phản hồi 200 OK."]
+            ))
+        }
+
+        let bestDeep = workingModels.count > 1 ? workingModels[1] : bestFast
+        var mergedList = scannedList
+        for w in workingModels.reversed() where !mergedList.contains(w) {
+            mergedList.insert(w, at: 0)
+        }
+        return AIProbeResult(
+            fastModel: bestFast,
+            deepModel: bestDeep,
+            scannedModels: mergedList,
+            endpointNote: endpointNote
+        )
+    }
+
+    private static func executeSingleCall(
+        provider: AIProvider,
+        model: String,
+        apiKey: String,
+        geminiMode: GeminiEndpointMode,
+        customEndpoint: String,
+        depth: AIContextDepth,
+        useStreaming: Bool,
+        systemPrompt: String,
+        history: [AIChatTurn],
+        maxOutputTokensOverride: Int? = nil,
+        timeoutOverride: TimeInterval? = nil,
+        onChunk: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        switch provider {
+        case .gemini:
+            return try await callGemini(
+                model: model,
+                apiKey: apiKey,
+                mode: geminiMode,
+                depth: depth,
+                useStreaming: useStreaming,
+                systemPrompt: systemPrompt,
+                history: history,
+                maxOutputTokensOverride: maxOutputTokensOverride,
+                timeoutOverride: timeoutOverride,
+                onChunk: onChunk
+            )
+        case .claude:
+            return try await callClaude(
+                model: model,
+                apiKey: apiKey,
+                depth: depth,
+                useStreaming: useStreaming,
+                systemPrompt: systemPrompt,
+                history: history,
+                maxOutputTokensOverride: maxOutputTokensOverride,
+                timeoutOverride: timeoutOverride,
+                onChunk: onChunk
+            )
+        case .openrouter, .groq, .openai, .deepseek, .grok, .custom:
+            let customClean = customEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let endpoint = (provider == .custom && !customClean.isEmpty) ? customClean : provider.defaultEndpoint
+            return try await callOpenAI(
+                provider: provider,
+                endpoint: endpoint,
+                model: model,
+                apiKey: apiKey,
+                depth: depth,
+                useStreaming: useStreaming,
+                systemPrompt: systemPrompt,
+                history: history,
+                maxOutputTokensOverride: maxOutputTokensOverride,
+                timeoutOverride: timeoutOverride,
+                onChunk: onChunk
+            )
+        }
+    }
+
     private static func callGemini(
         model: String,
         apiKey: String,
@@ -3087,63 +3639,97 @@ enum AIClient {
         useStreaming: Bool,
         systemPrompt: String,
         history: [AIChatTurn],
+        maxOutputTokensOverride: Int? = nil,
+        timeoutOverride: TimeInterval? = nil,
         onChunk: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
-        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = normalizeModelName(model, provider: .gemini)
         let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
         let methodAction = useStreaming ? "streamGenerateContent" : "generateContent"
 
         let vertexBase = "https://aiplatform.googleapis.com/v1/publishers/google/models/\(encodedModel):\(methodAction)"
-        let aiStudioBase = "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):\(methodAction)"
+        let aiStudioBetaBase = "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):\(methodAction)"
+        let aiStudioV1Base = "https://generativelanguage.googleapis.com/v1/models/\(encodedModel):\(methodAction)"
 
         let candidateBases: [String]
         switch mode {
-        case .vertex: candidateBases = [vertexBase]
-        case .aiStudio: candidateBases = [aiStudioBase]
-        case .auto: candidateBases = apiKey.hasPrefix("AQ.") ? [vertexBase, aiStudioBase] : [aiStudioBase, vertexBase]
+        case .vertex:
+            candidateBases = [vertexBase]
+        case .aiStudio:
+            candidateBases = [aiStudioBetaBase, aiStudioV1Base]
+        case .auto:
+            candidateBases = apiKey.hasPrefix("AQ.")
+                ? [vertexBase, aiStudioBetaBase, aiStudioV1Base]
+                : [aiStudioBetaBase, aiStudioV1Base, vertexBase]
         }
 
         let safeHistory = sanitizeAlternatingTurns(history)
-        let contents: [[String: Any]] = safeHistory.map { turn in
-            var parts: [[String: Any]] = []
-            if !turn.text.isEmpty {
-                parts.append(["text": turn.text])
+        func buildContents(foldSystemIntoFirstUser: Bool) -> [[String: Any]] {
+            var folded = false
+            return safeHistory.map { turn in
+                var parts: [[String: Any]] = []
+                var textOut = turn.text
+                if foldSystemIntoFirstUser && turn.isUser && !folded && !systemPrompt.isEmpty {
+                    textOut = "[Hướng dẫn hệ thống]\n\(systemPrompt)\n\n[Yêu cầu]\n\(textOut)"
+                    folded = true
+                }
+                if !textOut.isEmpty {
+                    parts.append(["text": textOut])
+                }
+                for img in turn.images {
+                    parts.append([
+                        "inlineData": [
+                            "mimeType": img.mimeType,
+                            "data": img.base64
+                        ]
+                    ])
+                }
+                return ["role": turn.isUser ? "user" : "model", "parts": parts]
             }
-            for img in turn.images {
-                parts.append([
-                    "inlineData": [
-                        "mimeType": img.mimeType,
-                        "data": img.base64
-                    ]
-                ])
-            }
-            return ["role": turn.isUser ? "user" : "model", "parts": parts]
         }
 
-        let maxTokens = depth == .deep ? 4096 : 2048
-        let plainBody = try JSONSerialization.data(withJSONObject: [
-            "systemInstruction": ["parts": [["text": systemPrompt]]],
-            "contents": contents,
+        let maxTokens = maxOutputTokensOverride ?? (depth == .deep ? 4096 : 2048)
+        let lowerModel = cleanModel.lowercased()
+        let isGemma = lowerModel.contains("gemma")
+        let supportsThinkingConfig = lowerModel.contains("2.5") || lowerModel.contains("gemini-3")
+
+        let standardContents = buildContents(foldSystemIntoFirstUser: false)
+        let foldedContents = buildContents(foldSystemIntoFirstUser: true)
+
+        let noSysBody = try JSONSerialization.data(withJSONObject: [
+            "contents": foldedContents,
             "generationConfig": [
                 "temperature": depth == .deep ? 0.25 : 0.2,
                 "maxOutputTokens": maxTokens
             ]
         ] as [String: Any])
 
-        let bodies: [Data]
-        if depth == .fast {
+        let plainBody = try JSONSerialization.data(withJSONObject: [
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "contents": standardContents,
+            "generationConfig": [
+                "temperature": depth == .deep ? 0.25 : 0.2,
+                "maxOutputTokens": maxTokens
+            ]
+        ] as [String: Any])
+
+        var bodies: [Data] = []
+        if isGemma {
+            // Model Gemma trên AI Studio không hỗ trợ trường systemInstruction -> gộp thẳng vào tin nhắn đầu
+            bodies = [noSysBody]
+        } else if depth == .fast && supportsThinkingConfig && maxOutputTokensOverride == nil {
             let fastBody = try JSONSerialization.data(withJSONObject: [
                 "systemInstruction": ["parts": [["text": systemPrompt]]],
-                "contents": contents,
+                "contents": standardContents,
                 "generationConfig": [
                     "temperature": 0.2,
                     "maxOutputTokens": maxTokens,
                     "thinkingConfig": ["thinkingBudget": 0]
                 ]
             ] as [String: Any])
-            bodies = [fastBody, plainBody]
+            bodies = [fastBody, plainBody, noSysBody]
         } else {
-            bodies = [plainBody]
+            bodies = [plainBody, noSysBody]
         }
 
         var lastError: Error?
@@ -3158,14 +3744,14 @@ enum AIClient {
                 try Task.checkCancellation()
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
-                req.timeoutInterval = 35
+                req.timeoutInterval = timeoutOverride ?? 35
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = payload
 
                 do {
                     if useStreaming {
                         let (bytes, response) = try await streamSession.bytes(for: req)
-                        try await validateStreamHTTP(response: response, bytes: bytes)
+                        try await validateStreamHTTP(response: response, bytes: bytes, provider: .gemini, model: cleanModel)
                         var accumulated = ""
                         for try await line in bytes.lines {
                             if Task.isCancelled { throw CancellationError() }
@@ -3178,12 +3764,21 @@ enum AIClient {
                             await onChunk(text)
                         }
                         if accumulated.isEmpty && !Task.isCancelled {
-                            throw NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Máy chủ Gemini không trả về nội dung."])
+                            throw AIHTTPFailure(
+                                statusCode: 500,
+                                provider: .gemini,
+                                model: cleanModel,
+                                serverMessage: "Máy chủ Gemini không trả về nội dung.",
+                                retryAfterSeconds: nil,
+                                isZeroQuota: false,
+                                isContextTooLarge: false,
+                                isOpenRouterPrivacyBlock: false
+                            )
                         }
                         return accumulated
                     } else {
                         let (data, response) = try await streamSession.data(for: req)
-                        try validateDataHTTP(response: response, data: data)
+                        try validateDataHTTP(response: response, data: data, provider: .gemini, model: cleanModel)
                         let text = extractGeminiText(from: data) ?? ""
                         if !text.isEmpty { await onChunk(text) }
                         return text
@@ -3191,13 +3786,13 @@ enum AIClient {
                 } catch {
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
                     lastError = error
-                    let code = (error as NSError).code
+                    let code = (error as? AIHTTPFailure)?.statusCode ?? (error as NSError).code
                     if code == 400 && bodyIdx + 1 < bodies.count { continue }
                     break
                 }
             }
 
-            let code = (lastError as NSError?)?.code ?? 0
+            let code = (lastError as? AIHTTPFailure)?.statusCode ?? (lastError as NSError?)?.code ?? 0
             let canTryNextBase = (baseIdx + 1 < candidateBases.count) && (code == 403 || code == 401 || code == 404 || code == 400)
             if canTryNextBase && !Task.isCancelled { continue }
             break
@@ -3226,6 +3821,8 @@ enum AIClient {
         useStreaming: Bool,
         systemPrompt: String,
         history: [AIChatTurn],
+        maxOutputTokensOverride: Int? = nil,
+        timeoutOverride: TimeInterval? = nil,
         onChunk: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         guard let url = URL(string: AIProvider.claude.defaultEndpoint) else {
@@ -3233,7 +3830,7 @@ enum AIClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 35
+        req.timeoutInterval = timeoutOverride ?? 35
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -3261,7 +3858,7 @@ enum AIClient {
 
         let body: [String: Any] = [
             "model": model,
-            "max_tokens": depth == .deep ? 4096 : 2048,
+            "max_tokens": maxOutputTokensOverride ?? (depth == .deep ? 4096 : 2048),
             "stream": useStreaming,
             "system": systemPrompt,
             "messages": messages
@@ -3270,7 +3867,7 @@ enum AIClient {
 
         if useStreaming {
             let (bytes, response) = try await streamSession.bytes(for: req)
-            try await validateStreamHTTP(response: response, bytes: bytes)
+            try await validateStreamHTTP(response: response, bytes: bytes, provider: .claude, model: model)
             var accumulated = ""
             for try await line in bytes.lines {
                 if Task.isCancelled { throw CancellationError() }
@@ -3287,7 +3884,7 @@ enum AIClient {
             return accumulated
         } else {
             let (data, response) = try await streamSession.data(for: req)
-            try validateDataHTTP(response: response, data: data)
+            try validateDataHTTP(response: response, data: data, provider: .claude, model: model)
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let content = json["content"] as? [[String: Any]] {
                 let text = content.compactMap { $0["text"] as? String }.joined()
@@ -3299,6 +3896,7 @@ enum AIClient {
     }
 
     private static func callOpenAI(
+        provider: AIProvider,
         endpoint: String,
         model: String,
         apiKey: String,
@@ -3306,18 +3904,22 @@ enum AIClient {
         useStreaming: Bool,
         systemPrompt: String,
         history: [AIChatTurn],
+        maxOutputTokensOverride: Int? = nil,
+        timeoutOverride: TimeInterval? = nil,
         onChunk: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         guard let url = URL(string: endpoint) else {
             throw NSError(domain: "AIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "Endpoint API không hợp lệ."])
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 35
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        let isOpenRouter = provider == .openrouter || endpoint.localizedCaseInsensitiveContains("openrouter.ai")
+        let lowerModel = model.lowercased()
+        let isOpenAIReasoning = provider == .openai && (lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4"))
+
+        var messages: [[String: Any]] = []
+        if !systemPrompt.isEmpty {
+            messages.append(["role": "system", "content": systemPrompt])
+        }
         for turn in sanitizeAlternatingTurns(history) {
             if turn.images.isEmpty {
                 messages.append(["role": turn.isUser ? "user" : "assistant", "content": turn.text])
@@ -3336,17 +3938,33 @@ enum AIClient {
             }
         }
 
-        let body: [String: Any] = [
+        var bodyDict: [String: Any] = [
             "model": model,
             "stream": useStreaming,
-            "messages": messages,
-            "temperature": depth == .deep ? 0.25 : 0.2
+            "messages": messages
         ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        if !isOpenAIReasoning {
+            bodyDict["temperature"] = depth == .deep ? 0.25 : 0.2
+        }
+        if let maxTok = maxOutputTokensOverride {
+            bodyDict["max_tokens"] = maxTok
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeoutOverride ?? 35
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if isOpenRouter {
+            // Header chuẩn bắt buộc/khuyên dùng của OpenRouter để routing ổn định cho model :free
+            req.setValue("https://tueehub.app", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("TueeHub IPA Studio", forHTTPHeaderField: "X-Title")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: bodyDict)
 
         if useStreaming {
             let (bytes, response) = try await streamSession.bytes(for: req)
-            try await validateStreamHTTP(response: response, bytes: bytes)
+            try await validateStreamHTTP(response: response, bytes: bytes, provider: provider, model: model)
             var accumulated = ""
             for try await line in bytes.lines {
                 if Task.isCancelled { throw CancellationError() }
@@ -3364,7 +3982,7 @@ enum AIClient {
             return accumulated
         } else {
             let (data, response) = try await streamSession.data(for: req)
-            try validateDataHTTP(response: response, data: data)
+            try validateDataHTTP(response: response, data: data, provider: provider, model: model)
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let choices = json["choices"] as? [[String: Any]],
                let msg = choices.first?["message"] as? [String: Any],
@@ -3389,29 +4007,33 @@ enum AIClient {
 
         if provider == .gemini {
             let vertexBase = "https://aiplatform.googleapis.com/v1/publishers/google/models"
-            let aiStudioBase = "https://generativelanguage.googleapis.com/v1beta/models"
+            let aiStudioBetaBase = "https://generativelanguage.googleapis.com/v1beta/models"
+            let aiStudioV1Base = "https://generativelanguage.googleapis.com/v1/models"
             let candidates: [(base: String, label: String)]
             switch geminiMode {
             case .vertex: candidates = [(vertexBase, "Vertex AI")]
-            case .aiStudio: candidates = [(aiStudioBase, "AI Studio")]
+            case .aiStudio: candidates = [(aiStudioBetaBase, "AI Studio"), (aiStudioV1Base, "AI Studio v1")]
             case .auto:
                 candidates = cleanKey.hasPrefix("AQ.")
-                    ? [(vertexBase, "Vertex AI"), (aiStudioBase, "AI Studio")]
-                    : [(aiStudioBase, "AI Studio"), (vertexBase, "Vertex AI")]
+                    ? [(vertexBase, "Vertex AI"), (aiStudioBetaBase, "AI Studio"), (aiStudioV1Base, "AI Studio v1")]
+                    : [(aiStudioBetaBase, "AI Studio"), (aiStudioV1Base, "AI Studio v1"), (vertexBase, "Vertex AI")]
             }
 
             var lastErr: Error?
             for candidate in candidates {
                 try Task.checkCancellation()
                 guard var comps = URLComponents(string: candidate.base) else { continue }
-                comps.queryItems = [URLQueryItem(name: "key", value: cleanKey)]
+                comps.queryItems = [
+                    URLQueryItem(name: "pageSize", value: "100"),
+                    URLQueryItem(name: "key", value: cleanKey)
+                ]
                 guard let url = comps.url else { continue }
 
                 do {
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 15
                     let (data, response) = try await scanSession.data(for: req)
-                    try validateDataHTTP(response: response, data: data)
+                    try validateDataHTTP(response: response, data: data, provider: .gemini, model: "models")
                     if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let models = json["models"] as? [[String: Any]] {
                         let rawNames = models.compactMap { item -> String? in
@@ -3420,7 +4042,7 @@ enum AIClient {
                                !methods.contains("generateContent") {
                                 return nil
                             }
-                            return raw.components(separatedBy: "/").last
+                            return normalizeModelName(raw, provider: .gemini)
                         }
                         let filtered = filterChatModels(rawNames, provider: .gemini)
                         if !filtered.isEmpty {
@@ -3468,17 +4090,28 @@ enum AIClient {
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         } else {
             req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+            if provider == .openrouter {
+                req.setValue("https://tueehub.app", forHTTPHeaderField: "HTTP-Referer")
+                req.setValue("TueeHub IPA Studio", forHTTPHeaderField: "X-Title")
+            }
         }
 
         let (data, response) = try await scanSession.data(for: req)
-        try validateDataHTTP(response: response, data: data)
+        try validateDataHTTP(response: response, data: data, provider: provider, model: "models")
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = json["data"] as? [[String: Any]] else {
             throw NSError(domain: "AIClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Dữ liệu danh sách model trả về không đúng định dạng."])
         }
 
-        let rawIDs = list.compactMap { $0["id"] as? String }
+        var rawIDs = list.compactMap { $0["id"] as? String }
+        if provider == .openrouter {
+            // Đảm bảo luôn có bộ định tuyến miễn phí chính thức openrouter/free ở đầu danh sách
+            if !rawIDs.contains("openrouter/free") {
+                rawIDs.insert("openrouter/free", at: 0)
+            }
+        }
+
         let filtered = filterChatModels(rawIDs, provider: provider)
         guard !filtered.isEmpty else {
             throw NSError(domain: "AIClient", code: 404, userInfo: [NSLocalizedDescriptionKey: "API Key hợp lệ nhưng không có model chat nào khả dụng."])
@@ -3496,9 +4129,10 @@ enum AIClient {
     private static func filterChatModels(_ raw: [String], provider: AIProvider) -> [String] {
         let excludedKeywords = [
             "embedding", "embed", "whisper", "tts", "dall-e", "imagen", "veo",
-            "moderation", "audio", "realtime", "transcribe", "sora", "babbage",
-            "davinci", "aqa", "lyria", "playai", "guard", "vision-preview-only",
-            "speech", "image-gen", "video"
+            "moderation", "audio", "native-audio", "realtime", "transcribe", "sora",
+            "babbage", "davinci", "aqa", "lyria", "playai", "guard", "vision-preview-only",
+            "speech", "image-gen", "image-generation", "video", "robotics",
+            "computer-use", "deep-research", "bisection", "prompt-guard", "safeguard"
         ]
 
         var seen: Set<String> = []
@@ -3512,13 +4146,17 @@ enum AIClient {
                 guard allowedPrefixes.contains(where: { lower.hasPrefix($0) }) else { return false }
             case .gemini:
                 guard lower.contains("gemini") || lower.contains("gemma") else { return false }
+                if lower.contains("gemini-1.0") || lower == "gemini-pro" || lower == "gemini-pro-vision" { return false }
+                if lower.contains("-image") || lower.contains("live-") { return false }
             case .claude:
                 guard lower.contains("claude") else { return false }
             case .grok:
                 guard lower.contains("grok") else { return false }
             case .deepseek:
                 guard lower.contains("deepseek") else { return false }
-            case .groq, .openrouter, .custom:
+            case .groq:
+                if lower.contains("distil-whisper") || lower.contains("allam") { return false }
+            case .openrouter, .custom:
                 break
             }
             seen.insert(id)
@@ -3526,33 +4164,56 @@ enum AIClient {
         }
 
         return filtered.sorted { a, b in
-            let sa = modelRecencyScore(a)
-            let sb = modelRecencyScore(b)
+            let sa = modelReliabilityScore(a, provider: provider)
+            let sb = modelReliabilityScore(b, provider: provider)
             if sa != sb { return sa > sb }
             return a.localizedStandardCompare(b) == .orderedAscending
         }
     }
 
+    private static func modelReliabilityScore(_ id: String, provider: AIProvider) -> Int {
+        let lower = id.lowercased()
+        var score = modelRecencyScore(id)
+        if provider == .openrouter {
+            if lower == "openrouter/free" { score += 200 }
+            else if lower.hasSuffix(":free") { score += 110 }
+        }
+        if provider == .gemini {
+            if lower == "gemini-2.5-flash" { score += 140 }
+            else if lower == "gemini-2.5-flash-lite" { score += 130 }
+            else if lower == "gemini-2.0-flash" { score += 110 }
+            else if lower == "gemini-2.5-pro" { score += 100 }
+            if lower.contains("-exp") { score -= 60 }
+            if lower.contains("-preview") { score -= 25 }
+            if lower.contains("gemma") { score -= 15 }
+        }
+        if provider == .groq {
+            if lower == "llama-3.3-70b-versatile" { score += 120 }
+            else if lower == "llama-3.1-8b-instant" { score += 110 }
+        }
+        return score
+    }
+
     private static func pickFastAndDeep(from models: [String], provider: AIProvider) -> (fast: String, deep: String) {
         let fastScore: (String) -> Int = { name in
             let l = name.lowercased()
-            var score = modelRecencyScore(name)
+            var score = modelReliabilityScore(name, provider: provider)
             if l.contains("flash-lite") || l.contains("nano") { score += 55 }
             if l.contains("flash") || l.contains("mini") || l.contains("haiku") || l.contains("instant") { score += 80 }
             if l.contains("8b") || l.contains("chat") { score += 35 }
-            if provider == .openrouter && l.contains(":free") { score += 90 }
-            if l.contains("pro") || l.contains("opus") || l.contains("reasoner") || l.contains("r1") { score -= 25 }
+            if provider == .openrouter && (l == "openrouter/free" || l.hasSuffix(":free")) { score += 100 }
+            if l.contains("pro") || l.contains("opus") || l.contains("reasoner") || l.contains("r1") { score -= 35 }
             return score
         }
 
         let deepScore: (String) -> Int = { name in
             let l = name.lowercased()
-            var score = modelRecencyScore(name)
+            var score = modelReliabilityScore(name, provider: provider)
             if l.contains("opus") || l.contains("reasoner") || l.contains("r1") || l.contains("o3") || l.contains("o4") { score += 85 }
             if l.contains("pro") || l.contains("sonnet") || l.contains("gpt-5") || l.contains("gpt-4.1") || l.contains("120b") || l.contains("70b") { score += 75 }
             if l.contains("grok-4") || l.contains("grok-3") { score += 65 }
-            if provider == .openrouter && l.contains(":free") { score += 60 }
-            if l.contains("mini") || l.contains("nano") || l.contains("lite") || l.contains("haiku") || l.contains("8b") { score -= 30 }
+            if provider == .openrouter && l.hasSuffix(":free") { score += 70 }
+            if l.contains("mini") || l.contains("nano") || l.contains("lite") || l.contains("haiku") || l.contains("8b") { score -= 25 }
             return score
         }
 
@@ -3564,8 +4225,9 @@ enum AIClient {
     private static func modelRecencyScore(_ id: String) -> Int {
         let lower = id.lowercased()
         var score = 0
-        if lower.contains("preview") || lower.contains("exp") { score -= 5 }
-        if lower.contains("latest") { score += 12 }
+        if lower.contains("preview") { score -= 12 }
+        if lower.contains("exp") { score -= 25 }
+        if lower.contains("latest") { score += 10 }
         let tokens = lower.components(separatedBy: CharacterSet(charactersIn: "-_/ :"))
         for token in tokens {
             if let num = Double(token), num > 0 && num < 100 {
@@ -3577,44 +4239,104 @@ enum AIClient {
         return score
     }
 
-    private static func validateStreamHTTP(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
+    private static func validateStreamHTTP(
+        response: URLResponse,
+        bytes: URLSession.AsyncBytes,
+        provider: AIProvider,
+        model: String
+    ) async throws {
         guard let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) else { return }
         var errText = ""
         for try await line in bytes.lines {
             errText += line
-            if errText.count > 460 { break }
+            if errText.count > 1200 { break }
         }
-        throw NSError(
-            domain: "AIClient",
-            code: http.statusCode,
-            userInfo: [NSLocalizedDescriptionKey: formatHTTPError(code: http.statusCode, rawBody: errText)]
-        )
+        throw buildHTTPFailure(http: http, rawBody: errText, provider: provider, model: model)
     }
 
-    private static func validateDataHTTP(response: URLResponse, data: Data) throws {
+    private static func validateDataHTTP(
+        response: URLResponse,
+        data: Data,
+        provider: AIProvider,
+        model: String
+    ) throws {
         guard let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) else { return }
         let errText = String(data: data, encoding: .utf8) ?? ""
-        throw NSError(
-            domain: "AIClient",
-            code: http.statusCode,
-            userInfo: [NSLocalizedDescriptionKey: formatHTTPError(code: http.statusCode, rawBody: String(errText.prefix(460)))]
-        )
+        throw buildHTTPFailure(http: http, rawBody: String(errText.prefix(1200)), provider: provider, model: model)
     }
 
-    private static func formatHTTPError(code: Int, rawBody: String) -> String {
-        switch code {
-        case 401: return "API Key không hợp lệ hoặc đã bị thu hồi (401)."
-        case 403: return "API Key không có quyền truy cập model/endpoint này (403). \(rawBody)"
-        case 404: return "Model không tồn tại hoặc key không hỗ trợ model này (404). Hãy bấm Quét lại model."
-        case 429: return "Vượt giới hạn tốc độ / hết hạn mức (429). Đã tự thử lại nhưng máy chủ vẫn bận."
-        case 500...599: return "Máy chủ AI đang quá tải (\(code)). Đã tự thử lại không thành công, hãy bấm Thử lại sau vài giây."
-        default: return "Lỗi API (\(code)): \(rawBody)"
+    private static func buildHTTPFailure(
+        http: HTTPURLResponse,
+        rawBody: String,
+        provider: AIProvider,
+        model: String
+    ) -> AIHTTPFailure {
+        var retryAfter: Double? = nil
+        if let ra = http.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let secs = Double(ra), secs > 0 {
+            retryAfter = secs
         }
+
+        var parsedMsg = rawBody
+        if let data = rawBody.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let errDict = json["error"] as? [String: Any] {
+                if let msg = errDict["message"] as? String, !msg.isEmpty {
+                    parsedMsg = msg
+                }
+                if let meta = errDict["metadata"] as? [String: Any],
+                   let rawMeta = meta["raw"] as? String, !rawMeta.isEmpty {
+                    parsedMsg += " (\(rawMeta))"
+                }
+                // Đọc retryDelay từ Google Gemini RetryInfo JSON (vd: "12s")
+                if retryAfter == nil, let details = errDict["details"] as? [[String: Any]] {
+                    for d in details {
+                        if let delayStr = d["retryDelay"] as? String {
+                            let digits = delayStr.filter { $0.isNumber || $0 == "." }
+                            if let secs = Double(digits), secs > 0 {
+                                retryAfter = secs
+                            }
+                        }
+                    }
+                }
+            } else if let msg = json["message"] as? String, !msg.isEmpty {
+                parsedMsg = msg
+            }
+        }
+
+        let lower = (parsedMsg + " " + rawBody).lowercased()
+        let isZeroQuota = lower.contains("limit: 0")
+            || lower.contains("quota exceeded for metric")
+            || lower.contains("daily limit")
+            || lower.contains("insufficient_quota")
+            || lower.contains("free_tier") && lower.contains("0")
+        let isContextTooLarge = lower.contains("tokens per min")
+            || lower.contains("tpm")
+            || lower.contains("request too large")
+            || lower.contains("context_length")
+            || lower.contains("maximum context")
+            || lower.contains("too many tokens")
+        let isOpenRouterPrivacy = provider == .openrouter
+            && http.statusCode == 404
+            && (lower.contains("data policy") || lower.contains("free model publication") || lower.contains("privacy"))
+
+        return AIHTTPFailure(
+            statusCode: http.statusCode,
+            provider: provider,
+            model: model,
+            serverMessage: parsedMsg,
+            retryAfterSeconds: retryAfter,
+            isZeroQuota: isZeroQuota,
+            isContextTooLarge: isContextTooLarge,
+            isOpenRouterPrivacyBlock: isOpenRouterPrivacy
+        )
     }
 
     private static func enrichError(_ error: Error) -> Error {
+        if let httpErr = error as? AIHTTPFailure {
+            return httpErr
+        }
         let ns = error as NSError
-        let msg = ns.localizedDescription
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
             case NSURLErrorTimedOut:
@@ -3625,9 +4347,6 @@ enum AIClient {
                 return NSError(domain: "AIClient", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "Kết nối mạng bị ngắt giữa chừng. Hãy bấm Thử lại."])
             default: break
             }
-        }
-        if ns.code == 403 && (msg.contains("aiplatform.googleapis.com") || msg.contains("PERMISSION_DENIED")) {
-            return NSError(domain: "AIClient", code: 403, userInfo: [NSLocalizedDescriptionKey: "Dự án Google Cloud chưa bật Vertex AI API (aiplatform.googleapis.com). Hãy đổi Cổng Gemini sang AI Studio hoặc bật Vertex AI trong Google Cloud Console."])
         }
         return error
     }
@@ -4667,6 +5386,10 @@ final class APIConfigStore {
     var customEndpoint: String = ""
     var customSystemInstruction: String = ""
     var useStreaming: Bool = true
+    var autoFallbackOnError: Bool = true
+    var isProbingWorkingModel: Bool = false
+    var probeStatusText: String = ""
+    var verifiedModelByProvider: [AIProvider: String] = [:]
 
     private(set) var keyCache: [AIProvider: String] = [:]
     var scannedModelsByProvider: [AIProvider: [String]] = [:]
@@ -4678,11 +5401,13 @@ final class APIConfigStore {
     @ObservationIgnored var onNotifyToast: ((String, Bool) -> Void)?
     @ObservationIgnored private var scanTasks: [AIProvider: Task<Void, Never>] = [:]
     @ObservationIgnored private var debounceTasks: [AIProvider: Task<Void, Never>] = [:]
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
 
     private let providerKey = "IPAStudio_v6_Provider"
     private let geminiModeKey = "IPAStudio_v6_GeminiMode"
     private let depthKey = "IPAStudio_v6_Depth"
     private let streamingKey = "IPAStudio_v6_Streaming"
+    private let autoFallbackKey = "IPAStudio_v81_AutoFallback"
     private let customEndpointKey = "IPAStudio_CustomEndpoint"
     private let customSystemKey = "IPAStudio_v65_CustomSystem"
     private let scannedModelsKey = "IPAStudio_v6_ScannedModels"
@@ -4704,6 +5429,9 @@ final class APIConfigStore {
         }
         if defaults.object(forKey: streamingKey) != nil {
             useStreaming = defaults.bool(forKey: streamingKey)
+        }
+        if defaults.object(forKey: autoFallbackKey) != nil {
+            autoFallbackOnError = defaults.bool(forKey: autoFallbackKey)
         }
         customEndpoint = defaults.string(forKey: customEndpointKey) ?? ""
         customSystemInstruction = defaults.string(forKey: customSystemKey) ?? ""
@@ -4825,6 +5553,104 @@ final class APIConfigStore {
         UserDefaults.standard.set(value, forKey: streamingKey)
     }
 
+    func setAutoFallbackOnError(_ value: Bool) {
+        autoFallbackOnError = value
+        UserDefaults.standard.set(value, forKey: autoFallbackKey)
+    }
+
+    func backupProviderTargets(excluding primary: AIProvider) -> [AIBackupProviderTarget] {
+        var targets: [AIBackupProviderTarget] = []
+        let priorityOrder: [AIProvider] = [.groq, .openrouter, .gemini, .deepseek, .openai, .claude, .grok, .custom]
+        for p in priorityOrder where p != primary {
+            let k = apiKey(for: p).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !k.isEmpty else { continue }
+            var models = [model(for: p, depth: contextDepth)]
+            for m in availableModels(for: p) where !models.contains(m) {
+                models.append(m)
+            }
+            targets.append(AIBackupProviderTarget(provider: p, apiKey: k, models: models))
+        }
+        return targets
+    }
+
+    func applyAutoHealedModel(
+        _ newModel: String,
+        for provider: AIProvider,
+        depth: AIContextDepth,
+        refreshedScan: ModelScanResult?
+    ) {
+        if let scan = refreshedScan, !scan.models.isEmpty {
+            scannedModelsByProvider[provider] = scan.models
+            persistScannedModels()
+            validationByProvider[provider] = .valid(count: scan.models.count, note: scan.endpointNote)
+        }
+        let clean = AIClient.normalizeModelName(newModel, provider: provider)
+        guard !clean.isEmpty else { return }
+        verifiedModelByProvider[provider] = clean
+        switch depth {
+        case .fast:
+            fastModelByProvider[provider] = clean
+            persistModelDict(fastModelByProvider, key: fastModelsKey)
+        case .deep:
+            deepModelByProvider[provider] = clean
+            persistModelDict(deepModelByProvider, key: deepModelsKey)
+        }
+    }
+
+    func findAndVerifyWorkingModel(for provider: AIProvider) {
+        let key = apiKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            onNotifyToast?("Hãy dán API Key của \(provider.rawValue) trước khi kiểm tra.", true)
+            return
+        }
+
+        probeTask?.cancel()
+        isProbingWorkingModel = true
+        probeStatusText = "Đang chuẩn bị test \(provider.rawValue)..."
+        let mode = geminiEndpointMode
+        let customEP = customEndpoint
+
+        probeTask = Task { [weak self] in
+            do {
+                let res = try await AIClient.probeWorkingModels(
+                    provider: provider,
+                    apiKey: key,
+                    geminiMode: mode,
+                    customEndpoint: customEP,
+                    onProgress: { status in
+                        await MainActor.run { [weak self] in
+                            self?.probeStatusText = status
+                        }
+                    }
+                )
+                guard !Task.isCancelled, let self else { return }
+
+                self.scannedModelsByProvider[provider] = res.scannedModels
+                self.persistScannedModels()
+                self.fastModelByProvider[provider] = res.fastModel
+                self.persistModelDict(self.fastModelByProvider, key: self.fastModelsKey)
+                self.deepModelByProvider[provider] = res.deepModel
+                self.persistModelDict(self.deepModelByProvider, key: self.deepModelsKey)
+                self.verifiedModelByProvider[provider] = res.fastModel
+                self.validationByProvider[provider] = .valid(
+                    count: res.scannedModels.count,
+                    note: "Đã test OK: \(res.fastModel)"
+                )
+                self.isProbingWorkingModel = false
+                self.probeStatusText = ""
+                Haptics.success()
+                self.onNotifyToast?("Đã tìm thấy model chạy thật: \(res.fastModel)", false)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.isProbingWorkingModel = false
+                self.probeStatusText = ""
+                self.validationByProvider[provider] = .invalid(error.localizedDescription)
+                Haptics.error()
+                self.onNotifyToast?("Test thất bại — xem chi tiết lỗi bên trên", true)
+            }
+        }
+    }
+
     func updateAPIKey(_ newValue: String, for provider: AIProvider) {
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let previous = keyCache[provider] ?? ""
@@ -4867,6 +5693,7 @@ final class APIConfigStore {
 
         scanTasks[provider]?.cancel()
         validationByProvider[provider] = .scanning
+        Task { await ModelHealthTracker.shared.reset(provider: provider) }
         let mode = geminiEndpointMode
         let customEP = customEndpoint
 
@@ -7136,19 +7963,28 @@ final class AIChatStore {
 
                 try Task.checkCancellation()
 
-                let fullReply = try await AIClient.send(
+                let candidatePool = self.config.availableModels(for: provider)
+                let backupTargets = self.config.autoFallbackOnError
+                    ? self.config.backupProviderTargets(excluding: provider)
+                    : []
+                let autoFallback = self.config.autoFallbackOnError
+
+                let sendResult = try await AIClient.sendSmart(
                     provider: provider,
                     model: activeModel,
                     apiKey: key,
+                    candidateModels: candidatePool,
+                    backupProviders: backupTargets,
+                    autoFallback: autoFallback,
                     geminiMode: mode,
                     customEndpoint: endpoint,
                     depth: depth,
                     useStreaming: streaming,
                     systemPrompt: sysPrompt,
                     history: turns,
-                    onRetryStatus: { attempt, maxRetries in
+                    onStatusUpdate: { note in
                         await MainActor.run {
-                            replyMsg.statusNote = "Mạng/máy chủ bận — đang thử lại (\(attempt)/\(maxRetries))..."
+                            replyMsg.statusNote = note
                         }
                     },
                     onBatchChunk: { batch in
@@ -7163,7 +7999,30 @@ final class AIChatStore {
                 self.waitTimerTask?.cancel()
                 replyMsg.isStreaming = false
                 replyMsg.statusNote = nil
-                let finalRaw = fullReply.isEmpty ? replyMsg.text : fullReply
+
+                if sendResult.wasFallback {
+                    replyMsg.modelBadge = "\(sendResult.usedProvider.rawValue) • \(sendResult.usedModel) • Tự chuyển"
+                    if sendResult.usedProvider == provider && sendResult.primaryWasDead404 {
+                        self.config.applyAutoHealedModel(
+                            sendResult.usedModel,
+                            for: provider,
+                            depth: depth,
+                            refreshedScan: sendResult.refreshedScan
+                        )
+                        self.workspace.showToast("Model cũ lỗi 404 — đã tự đổi sang \(sendResult.usedModel)")
+                    } else if let scan = sendResult.refreshedScan {
+                        self.config.applyAutoHealedModel(
+                            sendResult.usedModel,
+                            for: sendResult.usedProvider,
+                            depth: depth,
+                            refreshedScan: scan
+                        )
+                    }
+                } else {
+                    self.config.verifiedModelByProvider[provider] = sendResult.usedModel
+                }
+
+                let finalRaw = sendResult.text.isEmpty ? replyMsg.text : sendResult.text
                 let parsed = await Task.detached(priority: .userInitiated) {
                     AIPatchEngine.extractPatch(from: finalRaw)
                 }.value
@@ -9506,15 +10365,41 @@ struct AIModelSelectorSheet: View {
 
                     Button {
                         Haptics.light()
+                        config.findAndVerifyWorkingModel(for: activeProvider)
+                    } label: {
+                        HStack {
+                            Label(
+                                config.isProbingWorkingModel
+                                    ? (config.probeStatusText.isEmpty ? "Đang test model..." : config.probeStatusText)
+                                    : "Tự tìm & Test model chạy được (Fix 404/429)",
+                                systemImage: "checkmark.shield.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if config.isProbingWorkingModel { ProgressView() }
+                        }
+                    }
+                    .disabled(config.isProbingWorkingModel || isScanning || !config.hasKey(for: activeProvider))
+
+                    Button {
+                        Haptics.light()
                         config.scanModels(for: activeProvider, userInitiated: true)
                     } label: {
                         HStack {
-                            Label(isScanning ? "Đang quét model khả dụng..." : "Quét lại", systemImage: "arrow.clockwise")
+                            Label(isScanning ? "Đang quét danh sách model..." : "Quét lại danh sách model", systemImage: "arrow.clockwise")
                             Spacer()
                             if isScanning { ProgressView() }
                         }
                     }
-                    .disabled(isScanning || !config.hasKey(for: activeProvider))
+                    .disabled(isScanning || config.isProbingWorkingModel || !config.hasKey(for: activeProvider))
+
+                    Toggle(
+                        "Tự đổi model dự phòng khi lỗi 404 / 429",
+                        isOn: Binding(
+                            get: { config.autoFallbackOnError },
+                            set: { config.setAutoFallbackOnError($0) }
+                        )
+                    )
                 } header: {
                     Text("2. API Key (Lưu an toàn trong Keychain)")
                 } footer: {
@@ -9546,6 +10431,14 @@ struct AIModelSelectorSheet: View {
                                     .font(.subheadline.monospaced())
                                     .foregroundStyle(.primary)
                                 Spacer()
+                                if config.verifiedModelByProvider[activeProvider] == m {
+                                    Text("OK")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(Color.green)
+                                }
                                 if config.model(for: activeProvider, depth: .fast) == m {
                                     Text("Nhanh")
                                         .font(.caption2.weight(.semibold))
@@ -11292,6 +12185,14 @@ struct APISettingsTab: View {
                         isOn: Binding(
                             get: { config.useStreaming },
                             set: { config.setUseStreaming($0) }
+                        )
+                    )
+
+                    Toggle(
+                        "Tự đổi model / nguồn dự phòng khi 404 / 429",
+                        isOn: Binding(
+                            get: { config.autoFallbackOnError },
+                            set: { config.setAutoFallbackOnError($0) }
                         )
                     )
 
