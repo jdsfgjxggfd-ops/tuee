@@ -1,9 +1,9 @@
 // ============================================================================
-// TUEEHUB IPA STUDIO v8.1 — FULL EDITION + ANTI-404/429 SMART FAILOVER
+// TUEEHUB IPA STUDIO v8.2 — MINIMALIST UI EDITION (ZERO-BLOAT + ANTI-404/429)
 // (XÓA CODE CŨ, DÁN TOÀN BỘ VÀO Sources/ContentView.swift)
-// Bao gồm: Repo Hub, Tải Resumable, Giải nén .DEB + Kho Tweak, Soi sâu Mach-O/ObjC/Hex,
-// Kiểm toán Bảo mật, Sửa Cây Plist, Entitlements/X.509, Đa Workspace, PlugIns,
-// Công thức Mod, Diff bản gốc, Grep nội dung, Dịch .strings & AI Failover v8.1
+// Bao gồm: Giao diện Tối giản Tinh tế v8.2 (Fix toàn bộ nút phình), AI Failover 404/429,
+// Repo Hub, Tải Resumable, Giải nén .DEB + Kho Tweak, Soi sâu Mach-O/ObjC/Hex,
+// Kiểm toán Bảo mật, Sửa Cây Plist, Entitlements/X.509, Đa Workspace, PlugIns & Mod Recipes
 // ============================================================================
 
 import Foundation
@@ -8145,6 +8145,127 @@ struct DroppedFileTransfer: Transferable, Sendable {
 // Dán nối tiếp ngay sau dòng "// === HẾT PHẦN 3/5 ==="
 // ============================================================================
 
+// MARK: - Minimalist UI Design System (v8.2 — Zero-Bloat Precision Controls)
+struct StudioPrimaryButtonStyle: ButtonStyle {
+    var tint: Color = .accentColor
+    var height: CGFloat = 44
+    var cornerRadius: CGFloat = 13
+    var fullWidth: Bool = true
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.84)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .frame(height: height)
+            .background(
+                tint.opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.35),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(isEnabled ? 0.14 : 0.0), lineWidth: 0.5)
+            }
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.snappy(duration: 0.15), value: configuration.isPressed)
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+}
+
+struct StudioSecondaryButtonStyle: ButtonStyle {
+    var height: CGFloat = 40
+    var cornerRadius: CGFloat = 12
+    var fullWidth: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.84)
+            .foregroundStyle(isEnabled ? Color.primary : Color.secondary)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .frame(height: height)
+            .background(
+                Color.primary.opacity(configuration.isPressed ? 0.11 : 0.055),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            }
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.snappy(duration: 0.15), value: configuration.isPressed)
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+}
+
+struct StudioCompactPillButtonStyle: ButtonStyle {
+    var prominent: Bool = false
+    var tint: Color = .accentColor
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .foregroundStyle(prominent ? Color.white : (isEnabled ? tint : Color.secondary))
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(
+                prominent
+                    ? tint.opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1.0) : 0.35)
+                    : tint.opacity(isEnabled ? (configuration.isPressed ? 0.18 : 0.10) : 0.05),
+                in: Capsule()
+            )
+            .fixedSize(horizontal: true, vertical: false)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(.snappy(duration: 0.14), value: configuration.isPressed)
+            .contentShape(Capsule())
+    }
+}
+
+struct StudioIconCircleButtonStyle: ButtonStyle {
+    var size: CGFloat = 30
+    var tint: Color = .primary
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(isEnabled ? tint : Color.secondary)
+            .frame(width: size, height: size)
+            .background(
+                Color.primary.opacity(configuration.isPressed ? 0.13 : 0.06),
+                in: Circle()
+            )
+            .fixedSize()
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(.snappy(duration: 0.14), value: configuration.isPressed)
+            .contentShape(Circle())
+    }
+}
+
+struct StudioMicroBadge: View {
+    let text: String
+    var tint: Color = .secondary
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(tint.opacity(0.12), in: Capsule())
+    }
+}
+
 // MARK: - Markdown, Heading, Blockquote, Table & Code Block Parser (v8.0)
 enum MessageContentBlock: Identifiable, Sendable {
     case text(id: Int, content: String)
@@ -8646,15 +8767,15 @@ struct AIStudioTab: View {
                                 }
                             } label: {
                                 Image(systemName: "arrow.down")
-                                    .font(.caption.weight(.bold))
+                                    .font(.system(size: 12, weight: .bold))
                                     .foregroundStyle(.primary)
                                     .frame(width: 34, height: 34)
                             }
-                            .buttonStyle(.glass)
-                            .buttonBorderShape(.circle)
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: .circle)
                             .padding(.trailing, 16)
                             .padding(.bottom, 10)
-                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                            .transition(.scale(scale: 0.75).combined(with: .opacity))
                             .accessibilityLabel("Cuộn xuống tin nhắn mới nhất")
                         }
                     }
@@ -8848,60 +8969,76 @@ struct AIStudioTab: View {
 
     private var emptyStateView: some View {
         ScrollView {
-            VStack(spacing: 20) {
-                Spacer(minLength: 28)
+            VStack(spacing: 22) {
+                Spacer(minLength: 24)
 
-                VStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 40, weight: .semibold))
-                        .foregroundStyle(.tint)
-                        .symbolEffect(.pulse.byLayer)
+                VStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.1))
+                        .frame(width: 54, height: 54)
+                        .overlay {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(.tint)
+                        }
 
-                    Text("AI Studio v8.0")
-                        .font(.title2.weight(.bold))
+                    Text("AI Studio")
+                        .font(.title3.weight(.semibold))
 
                     Text(
                         workspace.summary == nil
-                        ? "Đính kèm ảnh, PDF, mã nguồn, DOCX, XLSX, PPTX, ZIP hoặc dán trực tiếp từ Clipboard."
-                        : "Đang gắn với \(workspace.summary?.displayName ?? "IPA"). AI tạo gói patch áp dụng 1 chạm và cài thẳng ứng dụng về máy với chứng chỉ .p12."
+                        ? "Hỏi đáp, phân tích tài liệu, mã nguồn hoặc mở IPA để sửa nhanh bằng AI."
+                        : "Đang gắn với \(workspace.summary?.displayName ?? "IPA") • Tạo gói patch 1 chạm."
                     )
-                    .font(.subheadline)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 28)
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(quickPrompts) { item in
+                VStack(spacing: 0) {
+                    ForEach(Array(quickPrompts.enumerated()), id: \.element.id) { idx, item in
                         Button {
                             Haptics.light()
                             chat.sendMessage(item.prompt)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: item.icon)
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(.tint)
-                                    .frame(width: 28)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
+                                        .lineLimit(1)
                                     Text(item.prompt)
-                                        .font(.caption)
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 0)
                                 Image(systemName: "arrow.up.right")
-                                    .font(.caption.weight(.semibold))
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.tertiary)
                             }
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+
+                        if idx < quickPrompts.count - 1 {
+                            Divider()
+                                .padding(.leading, 48)
+                                .opacity(0.5)
+                        }
                     }
+                }
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
                 }
                 .padding(.horizontal, 16)
 
@@ -8910,23 +9047,20 @@ struct AIStudioTab: View {
                         openFilePicker()
                     } label: {
                         Label("Đính kèm tệp", systemImage: "paperclip")
-                            .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
+                    .buttonStyle(StudioSecondaryButtonStyle(height: 38, cornerRadius: 12, fullWidth: true))
 
                     Button {
                         Haptics.light()
                         chat.importFromClipboard()
                     } label: {
-                        Label("Dán Clipboard", systemImage: "doc.on.clipboard")
-                            .font(.subheadline.weight(.semibold))
+                        Label("Clipboard", systemImage: "doc.on.clipboard")
                     }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
+                    .buttonStyle(StudioSecondaryButtonStyle(height: 38, cornerRadius: 12, fullWidth: true))
                 }
+                .padding(.horizontal, 16)
 
-                Spacer(minLength: 24)
+                Spacer(minLength: 20)
             }
             .frame(maxWidth: .infinity)
         }
@@ -9030,8 +9164,8 @@ private struct AIStudioHeaderBar: View {
     }
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
                 Button(action: onOpenModelPicker) {
                     HStack(spacing: 6) {
                         if case .scanning = config.validationState(for: config.selectedProvider) {
@@ -9040,19 +9174,20 @@ private struct AIStudioHeaderBar: View {
                         } else {
                             Circle()
                                 .fill(indicatorColor)
-                                .frame(width: 8, height: 8)
+                                .frame(width: 7, height: 7)
                         }
                         Text(config.activeModel)
-                            .font(.caption.weight(.semibold).monospaced())
+                            .font(.caption.weight(.medium).monospaced())
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                             .contentTransition(.numericText())
                         Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.semibold))
+                            .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 11)
+                    .frame(height: 32)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .capsule)
@@ -9064,19 +9199,20 @@ private struct AIStudioHeaderBar: View {
                     ForEach(AIContextDepth.allCases) { depth in
                         let isSelected = config.contextDepth == depth
                         Button {
-                            withAnimation(.snappy(duration: 0.26, extraBounce: 0.08)) {
+                            withAnimation(.snappy(duration: 0.24, extraBounce: 0.06)) {
                                 config.switchDepth(depth)
                             }
                         } label: {
                             Text(depth.rawValue)
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
                                 .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 10)
+                                .frame(height: 26)
                                 .background {
                                     if isSelected {
                                         Capsule()
-                                            .fill(Color.accentColor.opacity(0.24))
+                                            .fill(Color.accentColor.opacity(0.22))
                                             .matchedGeometryEffect(id: "depthActivePill", in: glassNamespace)
                                     }
                                 }
@@ -9085,12 +9221,14 @@ private struct AIStudioHeaderBar: View {
                     }
                 }
                 .padding(3)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .glassEffect(.regular.interactive(), in: .capsule)
                 .glassEffectID("depthSwitcher", in: glassNamespace)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.vertical, 5)
     }
 }
 
@@ -9228,25 +9366,26 @@ private struct AIStudioComposerBar: View {
                     }
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 34, height: 34)
-                        .background(Color.primary.opacity(0.08), in: Circle())
+                        .frame(width: 32, height: 32)
+                        .background(Color.primary.opacity(0.07), in: Circle())
                 }
                 .menuStyle(.button)
                 .menuIndicator(.hidden)
                 .buttonStyle(.plain)
+                .fixedSize()
                 .accessibilityLabel("Đính kèm tệp, ảnh hoặc dán Clipboard")
 
                 TextField(
-                    chat.pendingAttachments.isEmpty ? "Nhập yêu cầu..." : "Hỏi về \(chat.pendingAttachments.count) tệp đã đính kèm...",
+                    chat.pendingAttachments.isEmpty ? "Nhập yêu cầu..." : "Hỏi về \(chat.pendingAttachments.count) tệp...",
                     text: $chat.draftText,
                     axis: .vertical
                 )
                 .font(.subheadline)
                 .lineLimit(1...5)
-                .padding(.vertical, 7)
-                .frame(minHeight: 34, alignment: .center)
+                .padding(.vertical, 6)
+                .frame(minHeight: 32, alignment: .center)
 
                 if chat.isAIThinking {
                     Button {
@@ -9255,12 +9394,13 @@ private struct AIStudioComposerBar: View {
                         }
                     } label: {
                         Image(systemName: "stop.fill")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 32, height: 32)
                             .background(Color.red, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                     .accessibilityLabel("Dừng phản hồi AI")
                 } else {
                     Button {
@@ -9271,17 +9411,18 @@ private struct AIStudioComposerBar: View {
                         }
                     } label: {
                         Image(systemName: "arrow.up")
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 32, height: 32)
                             .background(
                                 (canSend && !chat.isProcessingAttachments)
                                     ? Color.accentColor
-                                    : Color.secondary.opacity(0.35),
+                                    : Color.secondary.opacity(0.3),
                                 in: Circle()
                             )
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                     .disabled(!canSend || chat.isProcessingAttachments)
                     .accessibilityLabel("Gửi yêu cầu")
                 }
@@ -9639,36 +9780,34 @@ struct AIMessageBubble: View {
                 HStack(spacing: 8) {
                     Button(action: onRetry) {
                         Label("Thử lại", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .accentColor))
 
                     Button {
                         onCopy(message.text)
                     } label: {
                         Label("Copy lỗi", systemImage: "doc.on.doc")
-                            .font(.caption.weight(.semibold))
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .secondary))
                 }
             }
 
-            // MARK: - Thẻ AI Patch v7.1 (Áp dụng vào IPA + Nút Xanh Dương Cài đặt thẳng về máy)
+            // MARK: - Thẻ AI Patch v8.2 (Tối giản, nút gọn 40pt chuẩn tỉ lệ)
             if let patch = message.patch {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 6) {
                         Image(systemName: "wand.and.stars")
-                            .foregroundStyle(Color.green)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.accentColor)
                         Text(patch.summary ?? "Gói chỉnh sửa AI (\(patch.actions.count) bước)")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(patch.actions) { act in
                             HStack(alignment: .top, spacing: 6) {
-                                Text("•").foregroundStyle(.tint)
+                                Text("•").foregroundStyle(.secondary)
                                 Text(act.displayTitle)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
@@ -9677,68 +9816,49 @@ struct AIMessageBubble: View {
                     }
 
                     VStack(spacing: 8) {
-                        // Nút 1: Áp dụng ngay vào IPA
                         Button(action: onApply) {
                             Label(
-                                message.patchApplied ? "Đã áp dụng vào IPA" : "Áp dụng ngay vào IPA",
+                                message.patchApplied ? "Đã áp dụng vào IPA" : "Áp dụng vào IPA",
                                 systemImage: message.patchApplied ? "checkmark.circle.fill" : "bolt.fill"
                             )
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 2)
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(message.patchApplied ? Color.green : Color.indigo)
+                        .buttonStyle(StudioPrimaryButtonStyle(
+                            tint: message.patchApplied ? Color.green : Color.indigo,
+                            height: 40,
+                            cornerRadius: 11
+                        ))
                         .disabled(!canApplyPatch || message.patchApplied)
 
-                        // Nút 2 (v7.1): Nút XANH DƯƠNG "Tải xuống & Cài về máy" — bắt nhập .p12 + .mobileprovision + mật khẩu
                         Button(action: onDirectInstall) {
-                            HStack(spacing: 6) {
-                                Image(systemName: hasUsableCertificate ? "arrow.down.app.fill" : "lock.shield.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(hasUsableCertificate ? "Tải xuống & Cài về máy" : "Tải xuống & Cài về máy (Cần chứng chỉ)")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 2)
+                            Label(
+                                hasUsableCertificate ? "Cài đặt về máy" : "Cài về máy • Chứng chỉ",
+                                systemImage: hasUsableCertificate ? "arrow.down.app.fill" : "lock.shield.fill"
+                            )
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(Color.blue)
+                        .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 40, cornerRadius: 11))
                         .disabled(!canApplyPatch)
 
-                        if hasUsableCertificate, let certName = activeCertificateName {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.green)
-                                Text("Đang dùng chứng chỉ: \(certName)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .center)
-                        } else {
-                            HStack(spacing: 4) {
-                                Image(systemName: "key.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.blue)
-                                Text("Yêu cầu .p12 + .mobileprovision + mật khẩu để cài về máy")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .center)
+                        HStack(spacing: 5) {
+                            Image(systemName: hasUsableCertificate ? "checkmark.seal.fill" : "key.fill")
+                                .font(.caption2)
+                                .foregroundStyle(hasUsableCertificate ? Color.green : Color.secondary)
+                            Text(
+                                hasUsableCertificate
+                                    ? "Chứng chỉ: \(activeCertificateName ?? "")"
+                                    : "Cần .p12 + .mobileprovision để ký cài đặt"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         }
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
                 }
                 .padding(14)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: patchShape)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay {
-                    patchShape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
                 }
             }
         }
@@ -9854,14 +9974,9 @@ struct CertificateGateSheet: View {
                             Button {
                                 certs.confirmExistingCertificateAndProceed()
                             } label: {
-                                Label("Dùng chứng chỉ này & Cài về máy ngay", systemImage: "arrow.down.app.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(maxWidth: .infinity)
+                                Label("Dùng chứng chỉ này & Cài ngay", systemImage: "arrow.down.app.fill")
                             }
-                            .buttonStyle(.glassProminent)
-                            .buttonBorderShape(.capsule)
-                            .tint(Color.blue)
+                            .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 42, cornerRadius: 12))
                             .padding(.top, 4)
                         }
                         .padding(.vertical, 2)
@@ -9984,7 +10099,7 @@ struct CertificateGateSheet: View {
                             customName: customCertName
                         )
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 7) {
                             if certs.isValidatingImport {
                                 ProgressView()
                                     .tint(.white)
@@ -9994,18 +10109,12 @@ struct CertificateGateSheet: View {
                             }
                             Text(
                                 certs.isValidatingImport
-                                    ? "Đang xác thực .p12 & .mobileprovision..."
+                                    ? "Đang xác thực..."
                                     : (certs.hasPendingInstallAction ? "Xác thực & Cài về máy" : "Xác thực & Lưu chứng chỉ")
                             )
-                            .font(.subheadline.weight(.semibold))
                         }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 3)
                     }
-                    .buttonStyle(.glassProminent)
-                    .buttonBorderShape(.capsule)
-                    .tint(Color.blue)
+                    .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 42, cornerRadius: 12))
                     .disabled(!canSubmitImport)
                 } header: {
                     Text("Nhập bộ chứng chỉ mới (.p12 + .mobileprovision)")
@@ -10367,16 +10476,19 @@ struct AIModelSelectorSheet: View {
                         Haptics.light()
                         config.findAndVerifyWorkingModel(for: activeProvider)
                     } label: {
-                        HStack {
-                            Label(
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .foregroundStyle(.tint)
+                            Text(
                                 config.isProbingWorkingModel
                                     ? (config.probeStatusText.isEmpty ? "Đang test model..." : config.probeStatusText)
-                                    : "Tự tìm & Test model chạy được (Fix 404/429)",
-                                systemImage: "checkmark.shield.fill"
+                                    : "Tự tìm & Test model chạy được"
                             )
                             .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            if config.isProbingWorkingModel { ProgressView() }
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            Spacer(minLength: 4)
+                            if config.isProbingWorkingModel { ProgressView().controlSize(.small) }
                         }
                     }
                     .disabled(config.isProbingWorkingModel || isScanning || !config.hasKey(for: activeProvider))
@@ -10475,8 +10587,7 @@ struct AIModelSelectorSheet: View {
                                 customModelInput = ""
                             }
                         }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
+                        .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                         .disabled(customModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
@@ -10579,62 +10690,59 @@ struct IPAOverviewTab: View {
                 if let sum = store.summary {
                     List {
                         Section {
-                            VStack(spacing: 16) {
-                                HStack(spacing: 14) {
+                            VStack(spacing: 14) {
+                                HStack(spacing: 13) {
                                     if let img = store.appIconImage {
                                         Image(uiImage: img)
                                             .resizable()
                                             .scaledToFill()
-                                            .frame(width: 66, height: 66)
+                                            .frame(width: 60, height: 60)
                                             .clipShape(iconShape)
-                                            .overlay(iconShape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6))
+                                            .overlay(iconShape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
                                             .id(store.iconRefreshID)
                                     } else {
                                         Image(systemName: "app.dashed")
-                                            .font(.title)
+                                            .font(.title2)
                                             .foregroundStyle(.secondary)
-                                            .frame(width: 66, height: 66)
+                                            .frame(width: 60, height: 60)
                                             .background(Color(uiColor: .tertiarySystemFill), in: iconShape)
                                     }
 
-                                    VStack(alignment: .leading, spacing: 5) {
+                                    VStack(alignment: .leading, spacing: 4) {
                                         Text(sum.displayName)
-                                            .font(.title3.weight(.semibold))
+                                            .font(.headline.weight(.semibold))
                                             .lineLimit(1)
                                         Text(sum.bundleID)
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                            .truncationMode(.middle)
 
                                         HStack(spacing: 6) {
-                                            Text("v\(sum.version)")
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 9)
-                                                .padding(.vertical, 3)
-                                                .background(Color.accentColor.opacity(0.18), in: Capsule())
-                                                .foregroundStyle(.tint)
-
+                                            StudioMicroBadge(text: "v\(sum.version)", tint: .accentColor)
                                             if let enc = sum.machO?.isEncrypted {
-                                                Text(enc ? "FairPlay Mã hóa" : "Đã giải mã")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .padding(.horizontal, 9)
-                                                    .padding(.vertical, 3)
-                                                    .background((enc ? Color.red : Color.green).opacity(0.18), in: Capsule())
-                                                    .foregroundStyle(enc ? Color.red : Color.green)
+                                                StudioMicroBadge(
+                                                    text: enc ? "FairPlay" : "Đã giải mã",
+                                                    tint: enc ? .red : .green
+                                                )
                                             }
                                         }
+                                        .padding(.top, 1)
                                     }
                                     Spacer(minLength: 0)
                                 }
 
-                                HStack(spacing: 10) {
-                                    QuickStatTile(icon: "doc.on.doc", title: "Tệp", value: "\(sum.totalFilesCount)")
+                                HStack(spacing: 0) {
+                                    QuickStatTile(icon: "doc", title: "Tệp", value: "\(sum.totalFilesCount)")
+                                    Divider().frame(height: 26).opacity(0.5)
                                     QuickStatTile(icon: "cpu", title: "Kiến trúc", value: sum.machO?.architectures.first ?? "N/A")
-                                    QuickStatTile(icon: "puzzlepiece.extension", title: "Dylib nhúng", value: "\(sum.machO?.injectedDylibs.count ?? 0)")
+                                    Divider().frame(height: 26).opacity(0.5)
+                                    QuickStatTile(icon: "puzzlepiece.extension", title: "Dylib", value: "\(sum.machO?.injectedDylibs.count ?? 0)")
                                 }
+                                .padding(.vertical, 8)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                                 VStack(spacing: 8) {
-                                    // Nút xanh dương Tải xuống & Cài thẳng về máy (bắt nhập .p12 + .mobileprovision + mật khẩu)
                                     Button {
                                         Haptics.medium()
                                         certs.requireCertificateAndExecute(
@@ -10649,44 +10757,40 @@ struct IPAOverviewTab: View {
                                             )
                                         }
                                     } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: certs.hasUsableCertificate ? "arrow.down.app.fill" : "lock.shield.fill")
-                                                .font(.body.weight(.semibold))
-                                            Text(certs.hasUsableCertificate ? "Tải xuống & Cài về máy" : "Cài về máy (Nhập chứng chỉ)")
-                                                .font(.headline)
-                                        }
-                                        .foregroundStyle(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 2)
+                                        Label(
+                                            certs.hasUsableCertificate ? "Cài đặt về máy" : "Cài về máy • Chứng chỉ",
+                                            systemImage: certs.hasUsableCertificate ? "arrow.down.app.fill" : "lock.shield.fill"
+                                        )
                                     }
-                                    .buttonStyle(.glassProminent)
-                                    .buttonBorderShape(.capsule)
-                                    .tint(Color.blue)
-                                    .controlSize(.large)
+                                    .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 44, cornerRadius: 13))
 
                                     Button {
                                         Haptics.light()
                                         certs.openCertificateManager()
                                     } label: {
-                                        HStack(spacing: 6) {
+                                        HStack(spacing: 5) {
                                             Image(systemName: certs.hasUsableCertificate ? "checkmark.seal.fill" : "signature")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(certs.hasUsableCertificate ? Color.green : Color.blue)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(certs.hasUsableCertificate ? Color.green : Color.secondary)
                                             Text(
                                                 certs.hasUsableCertificate
-                                                    ? "Chứng chỉ: \(certs.activeCertificate?.displayName ?? "") • \(certs.activeCertificate?.statusLabel ?? "")"
-                                                    : "Chưa gắn chứng chỉ .p12 & .mobileprovision — Bấm để nhập"
+                                                    ? "\(certs.activeCertificate?.displayName ?? "") • \(certs.activeCertificate?.statusLabel ?? "")"
+                                                    : "Chưa gắn chứng chỉ .p12 — Bấm để nhập"
                                             )
                                             .font(.caption2.weight(.medium))
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 9, weight: .semibold))
+                                                .foregroundStyle(.tertiary)
                                         }
+                                        .padding(.vertical, 2)
                                         .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 4)
                         }
 
                         // Kiểm tra nhanh độ sẵn sàng Sideload
@@ -10971,11 +11075,29 @@ struct IPAOverviewTab: View {
                         Text("Tệp .dylib sẽ được chép vào Frameworks/ và ghi thẳng lệnh tải vào header Mach-O.")
                     }
                 } else {
-                    ContentUnavailableView {
-                        Label("IPA Studio v8.0", systemImage: "shippingbox.and.arrow.backward")
-                    } description: {
-                        Text("Nhập file .ipa từ máy, tải từ Kho Nguồn Repo, tiêm .deb/.dylib, phân tích Mach-O & cài thẳng về máy.")
-                    } actions: {
+                    VStack(spacing: 24) {
+                        Spacer(minLength: 20)
+
+                        VStack(spacing: 10) {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
+                                .frame(width: 68, height: 68)
+                                .overlay {
+                                    Image(systemName: "shippingbox")
+                                        .font(.system(size: 28, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                }
+
+                            Text("IPA Studio")
+                                .font(.title2.weight(.semibold))
+
+                            Text("Giải nén, chỉnh sửa Info.plist, tiêm .deb/.dylib, phân tích Mach-O & cài thẳng về máy.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 32)
+                        }
+
                         VStack(spacing: 10) {
                             Button {
                                 Haptics.light()
@@ -10984,21 +11106,16 @@ struct IPAOverviewTab: View {
                                 }
                             } label: {
                                 Label("Nhập file .IPA", systemImage: "plus")
-                                    .foregroundStyle(.white)
                             }
-                            .buttonStyle(.glassProminent)
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.large)
+                            .buttonStyle(StudioPrimaryButtonStyle(tint: .accentColor, height: 46, cornerRadius: 14))
 
                             HStack(spacing: 10) {
                                 NavigationLink {
                                     IPARepoHubView(sourceStore: sourceStore, workspaceStore: store)
                                 } label: {
-                                    Label("Kho Nguồn IPA", systemImage: "globe")
-                                        .font(.subheadline.weight(.semibold))
+                                    Label("Kho Nguồn", systemImage: "globe")
                                 }
-                                .buttonStyle(.glass)
-                                .buttonBorderShape(.capsule)
+                                .buttonStyle(StudioSecondaryButtonStyle(height: 40, cornerRadius: 12, fullWidth: true))
 
                                 Button {
                                     Haptics.light()
@@ -11008,25 +11125,28 @@ struct IPAOverviewTab: View {
                                         certs.hasUsableCertificate ? "Chứng chỉ OK" : "Chứng chỉ",
                                         systemImage: certs.hasUsableCertificate ? "checkmark.seal.fill" : "signature"
                                     )
-                                    .font(.subheadline.weight(.semibold))
                                 }
-                                .buttonStyle(.glass)
-                                .buttonBorderShape(.capsule)
+                                .buttonStyle(StudioSecondaryButtonStyle(height: 40, cornerRadius: 12, fullWidth: true))
                             }
 
                             if !projectsStore.projects.isEmpty || !store.exportedIPAs.isEmpty {
                                 NavigationLink {
                                     WorkspaceProjectsView(projectsStore: projectsStore, workspace: store)
                                 } label: {
-                                    Label("Mở Dự án đã lưu (\(projectsStore.projects.count))", systemImage: "square.stack.3d.up")
-                                        .font(.caption.weight(.semibold))
+                                    Label("Dự án đã lưu (\(projectsStore.projects.count))", systemImage: "square.stack.3d.up")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 2)
+                                .padding(.top, 6)
                             }
                         }
+                        .frame(maxWidth: 300)
+
+                        Spacer(minLength: 32)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(uiColor: .systemGroupedBackground))
                 }
             }
             .navigationTitle("IPA Studio")
@@ -11137,8 +11257,7 @@ struct URLSchemesEditorView: View {
                         newScheme = ""
                         Haptics.light()
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                     .disabled(newScheme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -11252,10 +11371,8 @@ struct ExportedIPAsView: View {
                                 NativeShareHelper.share(url: item.url)
                             } label: {
                                 Image(systemName: "square.and.arrow.up")
-                                    .font(.subheadline.weight(.semibold))
                             }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
+                            .buttonStyle(StudioIconCircleButtonStyle(size: 30, tint: .accentColor))
                         }
                     }
                     .buttonStyle(.plain)
@@ -11294,17 +11411,15 @@ struct QuickStatTile: View {
     let title: String
     let value: String
 
-    private let tileShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             Text(value)
-                .font(.subheadline.weight(.semibold).monospaced())
+                .font(.subheadline.weight(.semibold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             HStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.caption2)
+                    .font(.system(size: 10))
                 Text(title)
                     .font(.caption2)
             }
@@ -11312,10 +11427,7 @@ struct QuickStatTile: View {
             .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 10)
-        .padding(.horizontal, 6)
-        .background(Color(uiColor: .tertiarySystemFill), in: tileShape)
-        .overlay(tileShape.strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
+        .padding(.horizontal, 4)
     }
 }
 
@@ -11800,8 +11912,7 @@ struct FileDetailEditorView: View {
                                     Haptics.medium()
                                     store.showToast("Đã thay \(count) vị trí (nhớ bấm Lưu)")
                                 }
-                                .buttonStyle(.glassProminent)
-                                .controlSize(.small)
+                                .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                                 .disabled(findQuery.isEmpty || matchCount == 0)
                             }
                         }
@@ -11841,13 +11952,9 @@ struct FileDetailEditorView: View {
                                 }
                             }
                         } label: {
-                            Label("Thay ảnh này từ Tệp", systemImage: "photo.badge.arrow.down")
-                                .font(.headline)
-                                .foregroundStyle(.white)
+                            Label("Thay ảnh từ Tệp", systemImage: "photo.badge.arrow.down")
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.large)
+                        .buttonStyle(StudioPrimaryButtonStyle(tint: .accentColor, height: 42, cornerRadius: 12, fullWidth: false))
                     }
                     .frame(maxWidth: .infinity)
                     .padding()
@@ -12256,10 +12363,8 @@ struct APISettingsTab: View {
                                         config.scanModels(for: provider, userInitiated: true)
                                     } label: {
                                         Image(systemName: "arrow.clockwise")
-                                            .font(.caption.weight(.semibold))
                                     }
-                                    .buttonStyle(.glass)
-                                    .controlSize(.mini)
+                                    .buttonStyle(StudioIconCircleButtonStyle(size: 28, tint: .secondary))
                                     .accessibilityLabel("Quét lại model cho \(provider.rawValue)")
                                 }
                             }
@@ -12449,23 +12554,31 @@ struct ContentView: View {
 
             if workspaceStore.isBusy {
                 ZStack {
-                    Color.black.opacity(0.28)
+                    Color.black.opacity(0.22)
                         .ignoresSafeArea()
 
-                    VStack(spacing: 12) {
-                        ProgressView(value: workspaceStore.busyProgress)
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text(workspaceStore.busyTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(Int(min(max(workspaceStore.busyProgress, 0), 1) * 100))%")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: min(max(workspaceStore.busyProgress, 0), 1))
                             .progressViewStyle(.linear)
-                            .frame(width: 220)
-                        Text(workspaceStore.busyTitle)
-                            .font(.headline)
                         Text(workspaceStore.busyDetail)
-                            .font(.caption.monospaced())
+                            .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .frame(maxWidth: 240)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(24)
-                    .glassEffect(.regular, in: .rect(cornerRadius: 28))
+                    .frame(width: 248)
+                    .padding(18)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 20))
                 }
                 .transition(.opacity)
             }
@@ -12475,17 +12588,18 @@ struct ContentView: View {
         }
         .overlay(alignment: .top) {
             if let toast = workspaceStore.toast {
-                HStack(spacing: 8) {
-                    Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                HStack(spacing: 7) {
+                    Image(systemName: toast.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(toast.isError ? Color.red : Color.green)
                     Text(toast.text)
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.medium))
                         .lineLimit(2)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .glassEffect(.regular.tint((toast.isError ? Color.red : Color.green).opacity(0.18)), in: .capsule)
-                .padding(.top, 8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular.tint((toast.isError ? Color.red : Color.green).opacity(0.12)), in: .capsule)
+                .padding(.top, 6)
                 .padding(.horizontal, 20)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -13498,26 +13612,24 @@ struct IPARepoHubView: View {
                     } description: {
                         Text("Thêm URL nguồn JSON chuẩn AltStore / SideStore / ESign / Scarlet hoặc dán trực tiếp link .ipa để tải về máy.")
                     } actions: {
-                        HStack(spacing: 10) {
+                        VStack(spacing: 8) {
                             Button {
                                 Haptics.light()
                                 showAddSourceSheet = true
                             } label: {
                                 Label("Thêm nguồn JSON", systemImage: "plus")
-                                    .foregroundStyle(.white)
                             }
-                            .buttonStyle(.glassProminent)
-                            .buttonBorderShape(.capsule)
+                            .buttonStyle(StudioPrimaryButtonStyle(tint: .accentColor, height: 42, cornerRadius: 12))
 
                             Button {
                                 Haptics.light()
                                 showDirectURLSheet = true
                             } label: {
-                                Label("Link .IPA trực tiếp", systemImage: "link")
+                                Label("Dán link .IPA trực tiếp", systemImage: "link")
                             }
-                            .buttonStyle(.glass)
-                            .buttonBorderShape(.capsule)
+                            .buttonStyle(StudioSecondaryButtonStyle(height: 38, cornerRadius: 11, fullWidth: true))
                         }
+                        .frame(maxWidth: 240)
                     }
                     .listRowBackground(Color.clear)
                 }
@@ -13715,14 +13827,8 @@ private struct IPARepoAppRow: View {
 
             Spacer(minLength: 8)
 
-            Button(action: onDownload) {
-                Text("Tải")
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-            }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.capsule)
+            Button("Tải", action: onDownload)
+                .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .accentColor))
         }
         .padding(.vertical, 2)
     }
@@ -13769,22 +13875,16 @@ private struct DownloadJobRow: View {
                 case .downloading:
                     Button(action: onPause) {
                         Image(systemName: "pause.fill")
-                            .font(.caption.weight(.bold))
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.mini)
+                    .buttonStyle(StudioIconCircleButtonStyle(size: 28, tint: .primary))
                 case .paused, .failed:
                     Button(action: onResume) {
                         Image(systemName: "play.fill")
-                            .font(.caption.weight(.bold))
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.mini)
+                    .buttonStyle(StudioIconCircleButtonStyle(size: 28, tint: .accentColor))
                 case .completed:
                     Button("Mở", action: onOpenInWorkspace)
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.glass)
-                        .controlSize(.mini)
+                        .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                 default:
                     ProgressView().controlSize(.mini)
                 }
@@ -13864,14 +13964,9 @@ private struct IPARepoAppDetailSheet: View {
                             )
                             dismiss()
                         } label: {
-                            Label("Tải v\(app.version) & Mở vào Workspace", systemImage: "arrow.down.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
+                            Label("Tải v\(app.version) & Mở", systemImage: "arrow.down.circle.fill")
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(Color.blue)
+                        .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 42, cornerRadius: 12))
                     }
                     .padding(.vertical, 4)
                 }
@@ -13911,9 +14006,7 @@ private struct IPARepoAppDetailSheet: View {
                                 )
                                 dismiss()
                             }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
+                            .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .accentColor))
                         }
                     }
                 }
@@ -15069,11 +15162,9 @@ struct TweakVaultView: View {
                         Button {
                             pickTweakFiles()
                         } label: {
-                            Label("Nhập .DEB hoặc .DYLIB", systemImage: "plus")
-                                .foregroundStyle(.white)
+                            Label("Nhập .DEB / .DYLIB", systemImage: "plus")
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
+                        .buttonStyle(StudioPrimaryButtonStyle(tint: .accentColor, height: 42, cornerRadius: 12, fullWidth: false))
                     }
                     .listRowBackground(Color.clear)
                 }
@@ -15088,16 +15179,11 @@ struct TweakVaultView: View {
                             selectedIDs.removeAll()
                         } label: {
                             Label(
-                                "Tiêm \(selectedTweaks.count) Tweak đã chọn vào IPA",
+                                "Tiêm \(selectedTweaks.count) Tweak vào IPA",
                                 systemImage: "bolt.fill"
                             )
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(Color.blue)
+                        .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 42, cornerRadius: 12))
                     }
                 } header: {
                     Text("Tùy chọn tiêm Tweak")
@@ -16451,8 +16537,7 @@ struct StreamingHexEditorView: View {
                     Button("Đi tới") {
                         jumpToHexOffset()
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .accentColor))
                 }
 
                 HStack(spacing: 8) {
@@ -16463,8 +16548,7 @@ struct StreamingHexEditorView: View {
                     Button(isSearching ? "..." : "Tìm") {
                         runHexSearch()
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                     .disabled(isSearching || searchHexText.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
 
@@ -16475,11 +16559,9 @@ struct StreamingHexEditorView: View {
                             loadCurrentPage()
                         }
                     } label: {
-                        Label("Trang trước", systemImage: "chevron.left")
-                            .font(.caption.weight(.semibold))
+                        Label("Trước", systemImage: "chevron.left")
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .primary))
                     .disabled(currentOffset == 0)
 
                     Spacer()
@@ -16491,11 +16573,9 @@ struct StreamingHexEditorView: View {
                             loadCurrentPage()
                         }
                     } label: {
-                        Label("Trang sau", systemImage: "chevron.right")
-                            .font(.caption.weight(.semibold))
+                        Label("Sau", systemImage: "chevron.right")
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .primary))
                     .disabled(currentOffset + UInt64(StreamingHexEngine.pageSize) >= totalSize)
                 }
             }
@@ -17755,8 +17835,7 @@ struct CustomEntitlementsEditorView: View {
                             store.showToast("Binary không có Entitlements nhúng", isError: true)
                         }
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .accentColor))
 
                     Button("Lấy từ Profile") {
                         if let active = certs.activeCertificate,
@@ -17769,8 +17848,7 @@ struct CustomEntitlementsEditorView: View {
                             store.showToast("Chưa có hồ sơ .mobileprovision hợp lệ", isError: true)
                         }
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: false, tint: .accentColor))
                 }
             } header: {
                 Text("Entitlements khi ký lại ứng dụng")
@@ -18304,11 +18382,9 @@ struct WorkspaceProjectsView: View {
                             saveNameInput = sum.displayName
                             showSavePrompt = true
                         } label: {
-                            Label("Lưu dự án", systemImage: "square.and.arrow.down")
-                                .font(.caption.weight(.semibold))
+                            Label("Lưu", systemImage: "square.and.arrow.down")
                         }
-                        .buttonStyle(.glassProminent)
-                        .controlSize(.small)
+                        .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                         .disabled(projectsStore.isWorking)
                     }
                 }
@@ -19291,10 +19367,7 @@ struct ModRecipesView: View {
             Button("Chạy") {
                 recipeStore.execute(recipe, on: workspace)
             }
-            .font(.caption.weight(.bold))
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
+            .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
             .disabled(workspace.summary == nil)
         }
         .padding(.vertical, 3)
@@ -19579,8 +19652,7 @@ struct IPAContentGrepView: View {
                     Button(isSearching ? "..." : "Tìm") {
                         runGrep()
                     }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
+                    .buttonStyle(StudioCompactPillButtonStyle(prominent: true, tint: .accentColor))
                     .disabled(isSearching || queryText.trimmingCharacters(in: .whitespaces).count < 2)
                 }
                 Toggle("Phân biệt hoa / thường", isOn: $caseSensitive)
@@ -19989,11 +20061,9 @@ struct AppIconStudioView: View {
                             }
                         }
                     } label: {
-                        Label("Chọn ảnh gốc khác từ Tệp", systemImage: "photo")
-                            .font(.subheadline.weight(.semibold))
+                        Label("Chọn ảnh khác từ Tệp", systemImage: "photo")
                     }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
+                    .buttonStyle(StudioSecondaryButtonStyle(height: 36, cornerRadius: 10))
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
@@ -20048,17 +20118,12 @@ struct AppIconStudioView: View {
                 Button {
                     applyRenderedIcon()
                 } label: {
-                    HStack {
+                    HStack(spacing: 7) {
                         if isApplying { ProgressView().tint(.white).controlSize(.small) }
-                        Text(isApplying ? "Đang thay toàn bộ AppIcon..." : "Áp dụng Icon này vào IPA")
-                            .font(.subheadline.weight(.semibold))
+                        Text(isApplying ? "Đang áp dụng Icon..." : "Áp dụng Icon vào IPA")
                     }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .tint(Color.blue)
+                .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 42, cornerRadius: 12))
                 .disabled(previewImage == nil || isApplying || store.summary == nil)
             }
         }
@@ -20184,14 +20249,9 @@ struct ExportedIPADetailSheet: View {
                             dismiss()
                             store.reinstallExportedIPA(item, metadata: m)
                         } label: {
-                            Label("Cài thẳng lại về iPhone (OTA)", systemImage: "arrow.down.app.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
+                            Label("Cài lại về iPhone", systemImage: "arrow.down.app.fill")
                         }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(Color.blue)
+                        .buttonStyle(StudioPrimaryButtonStyle(tint: Color.blue, height: 42, cornerRadius: 12))
 
                         Button {
                             dismiss()
